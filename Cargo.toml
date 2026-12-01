@@ -1,0 +1,137 @@
+[package]
+name = "esp32-ble-ota"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "no_std Embassy + trouble-host BLE OTA GATT service, A/B Flash switcher, persistent 32-peer bond store, and bootstrap firmware for the ESP32 BLE family"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "esp32_ble_ota"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ble-ota-bootstrap"
+path = "src/bin/ble_ota_bootstrap.rs"
+required-features = ["bootstrap"]
+
+[features]
+default = []
+
+# Internal umbrella feature enabled automatically by any concrete ESP32 chip feature.
+esp = [
+    "dep:esp-hal",
+    "dep:esp-bootloader-esp-idf",
+    "dep:esp-storage",
+    "dep:esp-radio",
+    "dep:esp-rtos",
+]
+
+# Enables the standalone `ble-ota-bootstrap` firmware binary dependencies.
+bootstrap = [
+    "esp",
+    "esp-hal/rt",
+    "dep:esp-alloc",
+    "dep:esp-backtrace",
+    "dep:esp-println",
+    "dep:embassy-executor",
+    "dep:log",
+]
+
+# Chip selection features (enable exactly one when targeting ESP32 hardware).
+esp32c3 = [
+    "esp",
+    "esp-hal/esp32c3",
+    "esp-bootloader-esp-idf/esp32c3",
+    "esp-storage/esp32c3",
+    "esp-radio/esp32c3",
+    "esp-rtos/esp32c3",
+    "esp-backtrace?/esp32c3",
+    "esp-println?/esp32c3",
+]
+esp32c6 = [
+    "esp",
+    "esp-hal/esp32c6",
+    "esp-bootloader-esp-idf/esp32c6",
+    "esp-storage/esp32c6",
+    "esp-radio/esp32c6",
+    "esp-rtos/esp32c6",
+    "esp-backtrace?/esp32c6",
+    "esp-println?/esp32c6",
+]
+esp32s3 = [
+    "esp",
+    "esp-hal/esp32s3",
+    "esp-bootloader-esp-idf/esp32s3",
+    "esp-storage/esp32s3",
+    "esp-radio/esp32s3",
+    "esp-rtos/esp32s3",
+    "esp-backtrace?/esp32s3",
+    "esp-println?/esp32s3",
+]
+esp32c2 = [
+    "esp",
+    "esp-hal/esp32c2",
+    "esp-bootloader-esp-idf/esp32c2",
+    "esp-storage/esp32c2",
+    "esp-radio/esp32c2",
+    "esp-rtos/esp32c2",
+    "esp-backtrace?/esp32c2",
+    "esp-println?/esp32c2",
+]
+esp32h2 = [
+    "esp",
+    "esp-hal/esp32h2",
+    "esp-bootloader-esp-idf/esp32h2",
+    "esp-storage/esp32h2",
+    "esp-radio/esp32h2",
+    "esp-rtos/esp32h2",
+    "esp-backtrace?/esp32h2",
+    "esp-println?/esp32h2",
+]
+
+[dependencies]
+# Core portable no_std dependencies (always enabled, host-testable)
+embassy-sync = "0.8"
+embassy-time = "0.5"
+embassy-futures = "0.1"
+embedded-hal = "1.0"
+embedded-hal-async = "1.0"
+embedded-storage = "0.3"
+heapless = { version = "0.9", features = ["serde"] }
+sha2 = { version = "0.10", default-features = false }
+serde = { version = "1.0", default-features = false, features = ["derive"] }
+postcard = "1.1"
+bt-hci = "0.10"
+static_cell = "2.1"
+trouble-host = { version = "0.8", default-features = false, features = ["default-packet-pool", "default-packet-pool-mtu-512", "gatt", "peripheral", "security", "derive", "serde"] }
+
+# Optional ESP32 hardware stack (activated via chip features)
+esp-hal = { version = "1.2", optional = true, features = ["unstable"] }
+esp-bootloader-esp-idf = { version = "0.6", optional = true, features = ["embedded-storage"] }
+esp-storage = { version = "0.10", optional = true, features = ["embedded-storage", "bytewise-read", "critical-section"] }
+esp-radio = { version = "1.0.0-beta.1", optional = true, features = ["ble", "unstable"] }
+esp-rtos = { version = "0.4", optional = true, features = ["embassy", "esp-radio"] }
+
+# Optional bootstrap-only dependencies
+esp-alloc = { version = "0.11", optional = true }
+esp-backtrace = { version = "0.20", optional = true, features = ["panic-handler", "println"] }
+esp-println = { version = "0.18", optional = true, features = ["log-04"] }
+embassy-executor = { version = "0.10", optional = true }
+log = { version = "0.4", optional = true }
+
+[dev-dependencies]
+critical-section = { version = "1.2", features = ["std"] }
+embassy-time = { version = "0.5", features = ["std", "generic-queue-8"] }
+
+[profile.dev]
+# Espressif BLE blobs require optimization level >= 2 for reliable radio timing.
+opt-level = "s"
+
+[profile.release]
+opt-level = "s"
+codegen-units = 1
+debug = 2
+incremental = false
+lto = "fat"
+overflow-checks = false
