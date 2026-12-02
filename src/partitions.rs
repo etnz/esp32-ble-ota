@@ -69,11 +69,11 @@ pub const APP_CFG_OFFSET: u32 = 0x003F_8000;
 /// Size of `app_cfg` (32 KB = 8 sectors).
 pub const APP_CFG_SIZE: u32 = 0x0000_8000;
 
-/// Custom ESP-IDF data partition subtype for `bond_store`.
-pub const BOND_STORE_SUBTYPE: u8 = 0x80;
+/// ESP-IDF data partition subtype for `bond_store` (`data, undefined` = `0x06`).
+pub const BOND_STORE_SUBTYPE: u8 = 0x06;
 
-/// Custom ESP-IDF data partition subtype for `app_cfg`.
-pub const APP_CFG_SUBTYPE: u8 = 0x81;
+/// ESP-IDF data partition subtype for `app_cfg` (`data, undefined` = `0x06`).
+pub const APP_CFG_SUBTYPE: u8 = 0x06;
 
 /// Maximum number of simultaneous persistent BLE peer bonds supported in `bond_store`.
 pub const MAX_BONDS: usize = 32;

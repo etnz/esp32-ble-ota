@@ -16,8 +16,8 @@ Because the partition table is flashed **once over USB** alongside `ble-ota-boot
 | *(Alignment Gap)* | *(unused)* | — | `0x00B000` | `0x00FFFF` | `0x005000` | `20 KB` | 5 | Ensures `ota_0` starts on a `64 KB` (`0x10000`) MMU page boundary |
 | **`ota_0`** | `app` | `ota_0` | `0x010000` | `0x1FFFFF` | `0x1F0000` | `1,984 KB` (`2,031,616 B`) | 496 | Symmetric OTA Application Slot 0 (`64 KB` MMU aligned) |
 | **`ota_1`** | `app` | `ota_1` | `0x200000` | `0x3EFFFF` | `0x1F0000` | `1,984 KB` (`2,031,616 B`) | 496 | Symmetric OTA Application Slot 1 (`64 KB` MMU aligned) |
-| **`bond_store`** | `data` | `0x80` | `0x3F0000` | `0x3F7FFF` | `0x008000` | `32 KB` | 8 | Isolated persistent BLE bond storage (up to 32 peers) |
-| **`app_cfg`** | `data` | `0x81` | `0x3F8000` | `0x3FFFFF` | `0x008000` | `32 KB` | 8 | Reserved for downstream firmware/board configuration (untouched by `esp32-ble-ota`) |
+| **`bond_store`** | `data` | `undefined` (`0x06`) | `0x3F0000` | `0x3F7FFF` | `0x008000` | `32 KB` | 8 | Isolated persistent BLE bond storage (up to 32 peers) |
+| **`app_cfg`** | `data` | `undefined` (`0x06`) | `0x3F8000` | `0x3FFFFF` | `0x008000` | `32 KB` | 8 | Reserved for downstream firmware/board configuration (untouched by `esp32-ble-ota`) |
 
 **Total Flash Used:** `0x400000` = `4,194,304 bytes` = `4.00 MiB` (`1,024` physical 4 KB erase sectors).
 

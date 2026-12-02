@@ -23,7 +23,6 @@ use esp_alloc as _;
 use esp_backtrace as _;
 use esp_bootloader_esp_idf::esp_app_desc;
 use esp_hal::clock::CpuClock;
-use esp_hal::efuse;
 use esp_hal::gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull};
 use esp_hal::timer::timg::TimerGroup;
 use esp_radio::ble::controller::BleConnector;
@@ -237,14 +236,10 @@ async fn main(spawner: Spawner) {
     let controller = ExternalController::<_, 20>::new(transport);
 
     let resources = RESOURCES.init(HostResources::new());
-    let mut mac = [0u8; 6];
-    mac.copy_from_slice(&efuse::base_mac_address().as_bytes()[..6]);
-    // Ensure a valid BLE Static Random Address (two MSBs = 0b11) derived deterministically from eFuse MAC.
-    mac[5] |= 0xC0;
-    let address = Address::random(mac);
 
+    // Use the ESP32 controller's factory-burned Public BD_ADDR (read via HCI ReadBdAddr) so
+    // ble-ota-bootstrap and all downstream firmwares share the exact same canonical BLE identity.
     let stack = trouble_host::new(controller, resources)
-        .set_random_address(address)
         .set_io_capabilities(IoCapabilities::NoInputNoOutput)
         .build();
 
