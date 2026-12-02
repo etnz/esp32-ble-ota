@@ -34,7 +34,8 @@ use esp32_ble_ota::state::{OtaState, OtaStateChannel};
 use esp32_ble_ota::uuids::{
     OTA_CONTROL_POINT_UUID_BYTES, OTA_CONTROL_POINT_UUID_STR, OTA_DATA_UUID_BYTES,
     OTA_DATA_UUID_STR, OTA_DEVICE_INFO_UUID_BYTES, OTA_DEVICE_INFO_UUID_STR,
-    OTA_SERVICE_UUID_BYTES, OTA_SERVICE_UUID_STR,
+    OTA_FIRMWARE_IDENTITY_UUID_BYTES, OTA_FIRMWARE_IDENTITY_UUID_STR, OTA_SERVICE_UUID_BYTES,
+    OTA_SERVICE_UUID_STR,
 };
 
 // ---------------------------------------------------------------------------
@@ -302,6 +303,7 @@ fn uuids_are_valid_distinct_v4_and_match_le_bytes() {
         (OTA_CONTROL_POINT_UUID_STR, OTA_CONTROL_POINT_UUID_BYTES),
         (OTA_DATA_UUID_STR, OTA_DATA_UUID_BYTES),
         (OTA_DEVICE_INFO_UUID_STR, OTA_DEVICE_INFO_UUID_BYTES),
+        (OTA_FIRMWARE_IDENTITY_UUID_STR, OTA_FIRMWARE_IDENTITY_UUID_BYTES),
     ];
 
     for (s, bytes) in pairs {
@@ -1059,4 +1061,147 @@ fn static_gatt_composition_and_state_channel_broadcast() {
         assert_eq!(ch.get(), OtaState::Idle);
         assert_eq!(engine.backend().otadata_commits, 0);
     });
+}
+
+// ---------------------------------------------------------------------------
+// 7. Shared Firmware Identity, BLE 5 Extended Advertising & ESP-IDF Image Hash Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn firmware_identity_short_full_mfg_and_gatt_round_trips() {
+    use esp32_ble_ota::{
+        BOOTSTRAP_FIRMWARE_NAME, DecodedIdentity, ExtendedAdvertisementPair, FirmwareIdentity,
+        IDENTITY_COMPANY_ID, IdentityError,
+    };
+
+    let sha: [u8; 32] = Sha256::digest(b"example-firmware-binary").into();
+    let id = FirmwareIdentity::new("plante", sha).unwrap();
+    assert_eq!(id.firmware_name(), "plante");
+
+    // Short Manufacturer Specific Data (8 lowercase hex chars + name).
+    let mut short_buf = [0u8; 64];
+    let short_len = id.encode_short_mfg_payload(&mut short_buf).unwrap();
+    assert_eq!(short_len, 3 + 8 + "plante".len());
+    match DecodedIdentity::decode_mfg_payload(&short_buf[..short_len]).unwrap() {
+        DecodedIdentity::Short {
+            sha256_hex_prefix,
+            firmware_name,
+        } => {
+            assert_eq!(sha256_hex_prefix, id.short_sha256_hex());
+            assert_eq!(firmware_name.as_str(), "plante");
+        }
+        other => panic!("Expected Short, got {other:?}"),
+    }
+
+    // Full Manufacturer Specific Data (64 lowercase hex chars + name).
+    let mut full_buf = [0u8; 128];
+    let full_len = id.encode_full_mfg_payload(&mut full_buf).unwrap();
+    assert_eq!(full_len, 3 + 64 + "plante".len());
+    match DecodedIdentity::decode_mfg_payload(&full_buf[..full_len]).unwrap() {
+        DecodedIdentity::Full {
+            sha256_hex,
+            firmware_name,
+        } => {
+            assert_eq!(sha256_hex, id.sha256_hex());
+            assert_eq!(firmware_name.as_str(), "plante");
+            assert_eq!(&sha256_hex[..8], &id.short_sha256_hex());
+        }
+        other => panic!("Expected Full, got {other:?}"),
+    }
+
+    // GATT characteristic round-trip.
+    let mut gatt_buf = [0u8; 64];
+    let gatt_len = id.encode_gatt_value(&mut gatt_buf).unwrap();
+    assert_eq!(gatt_len, 32 + "plante".len());
+    assert_eq!(FirmwareIdentity::decode_gatt_value(&gatt_buf[..gatt_len]), Ok(id.clone()));
+
+    // Reject invalid names / malformed payloads.
+    assert_eq!(FirmwareIdentity::new("", sha), Err(IdentityError::InvalidName));
+    assert_eq!(
+        DecodedIdentity::decode_mfg_payload(&[0x00, 0x01, 0x01]),
+        Err(IdentityError::MalformedRecord)
+    );
+
+    // Verify Legacy + Extended Advertising pair for ble-ota-bootstrap.
+    let boot_id = FirmwareIdentity::new(BOOTSTRAP_FIRMWARE_NAME, sha).unwrap();
+    let ext = ExtendedAdvertisementPair::build_bootstrap(&boot_id).unwrap();
+    assert!(ext.adv_len <= 31);
+    assert!(ext.legacy_scan_len <= 31);
+    assert!(ext.scan_len <= 251);
+    // Confirm Set 0 has no BTHome 0xFCD2 payload, carries Complete Local Name in legacy SCAN_RSP,
+    // and Set 1 carries CID 0xFFFF + full 64-char hex.
+    assert!(!ext.adv_bytes().windows(2).any(|w| w == [0xD2, 0xFC]));
+    let legacy_scan = ext.legacy_scan_bytes();
+    assert_eq!(legacy_scan[1], 0x09); // Complete Local Name
+    assert_eq!(
+        core::str::from_utf8(&legacy_scan[2..2 + (legacy_scan[0] as usize - 1)]).unwrap(),
+        esp32_ble_ota::BOOTSTRAP_DEVICE_NAME
+    );
+    let scan = ext.scan_bytes();
+    assert_eq!(scan[1], 0xFF);
+    assert_eq!(u16::from_le_bytes([scan[2], scan[3]]), IDENTITY_COMPANY_ID);
+    match DecodedIdentity::decode_mfg_payload(&scan[4..]).unwrap() {
+        DecodedIdentity::Full {
+            sha256_hex,
+            firmware_name,
+        } => {
+            assert_eq!(sha256_hex, boot_id.sha256_hex());
+            assert_eq!(firmware_name.as_str(), BOOTSTRAP_FIRMWARE_NAME);
+        }
+        other => panic!("Expected Full in scan_rsp, got {other:?}"),
+    }
+}
+
+#[test]
+fn esp_image_header_parser_matches_exact_firmware_bin_sha256() {
+    use esp32_ble_ota::{ImageHashError, compute_partition_image_sha256};
+
+    // Construct a synthetic valid ESP-IDF application binary with 2 segments + checksum + 32-byte trailer.
+    let mut img = Vec::new();
+    let mut hdr = [0u8; 24];
+    hdr[0] = 0xE9; // ESP_IMAGE_HEADER_MAGIC
+    hdr[1] = 2; // 2 segments
+    hdr[23] = 1; // hash_appended = true
+    img.extend_from_slice(&hdr);
+
+    // Segment 0: 100 bytes
+    img.extend_from_slice(&0x3C00_0020u32.to_le_bytes());
+    img.extend_from_slice(&100u32.to_le_bytes());
+    img.extend_from_slice(&vec![0xAA; 100]);
+
+    // Segment 1: 4213 bytes (intentionally non-16-byte aligned)
+    img.extend_from_slice(&0x4200_0020u32.to_le_bytes());
+    img.extend_from_slice(&4213u32.to_le_bytes());
+    img.extend_from_slice(&(0..4213usize).map(|i| (i * 7) as u8).collect::<Vec<_>>());
+
+    // Pad to 16-byte boundary (at least 1 byte for XOR checksum)
+    let padded_len = (img.len() + 16) & !15;
+    img.resize(padded_len, 0x00);
+    img[padded_len - 1] = 0xEF; // dummy XOR checksum
+
+    // Append 32-byte ESP-IDF body hash trailer
+    let body_hash: [u8; 32] = Sha256::digest(&img).into();
+    img.extend_from_slice(&body_hash);
+
+    // Expected sha256sum of the complete firmware.bin (including 32-byte trailer!)
+    let expected_bin_sha256: [u8; 32] = Sha256::digest(&img).into();
+
+    // Flash into ota_0 of MockNorFlash (with trailing erased 0xFF bytes in the partition)
+    let mut flash = MockNorFlash::new_4mb();
+    let mut aligned = img.clone();
+    while aligned.len() % 4 != 0 {
+        aligned.push(0xFF);
+    }
+    flash.write(OTA_0_OFFSET, &aligned).unwrap();
+
+    let (parsed_len, computed_sha256) =
+        compute_partition_image_sha256(&mut flash, OTA_0_OFFSET, OTA_SLOT_SIZE).unwrap();
+    assert_eq!(parsed_len as usize, img.len());
+    assert_eq!(computed_sha256, expected_bin_sha256);
+
+    // Blank ota_1 (all 0xFF) must cleanly return InvalidImageHeader.
+    assert_eq!(
+        compute_partition_image_sha256(&mut flash, OTA_1_OFFSET, OTA_SLOT_SIZE),
+        Err(ImageHashError::InvalidImageHeader)
+    );
 }

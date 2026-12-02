@@ -19,10 +19,13 @@ use esp_bootloader_esp_idf::partitions::{
     self, AppPartitionSubType, PARTITION_TABLE_MAX_LEN, PartitionType,
 };
 use esp_storage::{FlashStorage, FlashStorageError};
+use sha2::{Digest, Sha256};
 
+use crate::identity::{ImageHashError, parse_esp_image_total_len};
 use crate::ota_engine::OtaFlashBackend;
 use crate::partitions::{
-    FLASH_SECTOR_SIZE_U32, OtaSlot, PartitionRegion, REGION_OTA_0, REGION_OTA_1, align_up_sector,
+    FLASH_SECTOR_SIZE, FLASH_SECTOR_SIZE_U32, OtaSlot, PartitionRegion, REGION_OTA_0, REGION_OTA_1,
+    align_up_sector, align_up_word,
 };
 
 /// Async mutex sharing the single internal SPI Flash peripheral across OTA, `bond_store`, and
@@ -118,6 +121,49 @@ impl<'a, 'd> EspOtaFlashBackend<'a, 'd> {
             OtaSlot::Slot0 => self.slot0,
             OtaSlot::Slot1 => self.slot1,
         }
+    }
+
+    /// Compute the exact `(image_len, sha256)` of the `firmware.bin` currently executing in the
+    /// active OTA partition (`ota_0` or `ota_1`), yielding between 4 KB Flash reads.
+    ///
+    /// Matches `sha256sum firmware.bin` byte-for-byte for both USB-flashed and OTA-flashed images.
+    pub async fn compute_active_firmware_sha256(&self) -> Result<(u32, [u8; 32]), EspFlashError> {
+        let region = self.slot_region(self.active_slot);
+        let total_len = {
+            let mut guard = self.flash.lock().await;
+            parse_esp_image_total_len(&mut *guard, region.offset, region.size).map_err(|e| {
+                match e {
+                    ImageHashError::Flash(fe) => EspFlashError::Storage(fe),
+                    ImageHashError::InvalidImageHeader => EspFlashError::PartitionTable,
+                }
+            })?
+        };
+
+        #[repr(C, align(4))]
+        struct AlignedSector([u8; FLASH_SECTOR_SIZE]);
+
+        let mut buf = AlignedSector([0u8; FLASH_SECTOR_SIZE]);
+        let mut hasher = Sha256::new();
+        let mut offset: u32 = 0;
+
+        while offset < total_len {
+            let remaining = (total_len - offset) as usize;
+            let to_read = remaining.min(FLASH_SECTOR_SIZE);
+            let aligned_read = align_up_word(to_read);
+            {
+                let mut guard = self.flash.lock().await;
+                ReadNorFlash::read(
+                    &mut *guard,
+                    region.offset + offset,
+                    &mut buf.0[..aligned_read],
+                )?;
+            }
+            hasher.update(&buf.0[..to_read]);
+            offset += to_read as u32;
+            embassy_futures::yield_now().await;
+        }
+
+        Ok((total_len, hasher.finalize().into()))
     }
 }
 
@@ -233,4 +279,122 @@ pub async fn mark_running_firmware_valid(flash: &SharedFlash<'_>) -> Result<(), 
 /// Perform a clean SoC software reset after `COMMIT_OK` has been transmitted.
 pub fn software_reset() -> ! {
     esp_hal::system::software_reset()
+}
+
+/// Wrapper around [`esp_radio::ble::controller::BleConnector`] that serializes outgoing HCI
+/// packets synchronously via [`bt_hci::transport::PacketToController::write_hci`] before handing
+/// the pre-serialized frame to the controller.
+///
+/// Works around an upstream off-by-one bug in `bt-hci 0.10.1`'s `impl WriteHci for &[u8]`
+/// (`write_hci_async` writes `self.size()` = `len + 1` instead of `self.len()` for slice
+/// parameters such as `LeSetExtAdvData` and `LeSetExtScanResponseData`), which otherwise causes
+/// BLE 5.0 Extended Advertising to fail with `Invalid HCI Command Parameters (0x12)`.
+pub struct EspBleTransport<'d>(esp_radio::ble::controller::BleConnector<'d>);
+
+impl<'d> EspBleTransport<'d> {
+    /// Wrap an initialized [`esp_radio::ble::controller::BleConnector`].
+    pub const fn new(inner: esp_radio::ble::controller::BleConnector<'d>) -> Self {
+        Self(inner)
+    }
+}
+
+impl embedded_io::ErrorType for EspBleTransport<'_> {
+    type Error = esp_radio::ble::controller::BleConnectorError;
+}
+
+struct SliceWriter<'a> {
+    buf: &'a mut [u8],
+    pos: usize,
+}
+
+impl embedded_io::ErrorType for SliceWriter<'_> {
+    type Error = embedded_io::ErrorKind;
+}
+
+impl embedded_io::Write for SliceWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> Result<usize, Self::Error> {
+        let end = self.pos.checked_add(data.len()).ok_or(embedded_io::ErrorKind::OutOfMemory)?;
+        if end > self.buf.len() {
+            return Err(embedded_io::ErrorKind::OutOfMemory);
+        }
+        self.buf[self.pos..end].copy_from_slice(data);
+        self.pos = end;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+macro_rules! raw_hci_frame {
+    ($name:ident, $kind:expr) => {
+        struct $name<'a>(&'a [u8]);
+
+        impl bt_hci::transport::PacketToController for $name<'_> {
+            const KIND: bt_hci::transport::PacketKind = $kind;
+
+            fn size(&self) -> usize {
+                self.0.len()
+            }
+
+            fn write_hci<W: embedded_io::Write>(&self, mut writer: W) -> Result<(), W::Error> {
+                writer.write_all(self.0)
+            }
+
+            async fn write_hci_async<W: embedded_io_async::Write>(
+                &self,
+                mut writer: W,
+            ) -> Result<(), W::Error> {
+                writer.write_all(self.0).await
+            }
+        }
+    };
+}
+
+raw_hci_frame!(RawCmdFrame, bt_hci::transport::PacketKind::Cmd);
+raw_hci_frame!(RawAclFrame, bt_hci::transport::PacketKind::AclData);
+raw_hci_frame!(RawSyncFrame, bt_hci::transport::PacketKind::SyncData);
+raw_hci_frame!(RawEventFrame, bt_hci::transport::PacketKind::Event);
+raw_hci_frame!(RawIsoFrame, bt_hci::transport::PacketKind::IsoData);
+
+impl bt_hci::transport::Transport for EspBleTransport<'_> {
+    async fn read<'a, P: bt_hci::transport::PacketToHost<'a>>(
+        &self,
+        rx: &'a mut [u8],
+    ) -> Result<P, Self::Error> {
+        bt_hci::transport::Transport::read(&self.0, rx).await
+    }
+
+    async fn write<P: bt_hci::transport::PacketToController>(
+        &self,
+        tx: &P,
+    ) -> Result<(), Self::Error> {
+        let mut buf = [0u8; 260];
+        let mut writer = SliceWriter {
+            buf: &mut buf,
+            pos: 0,
+        };
+        tx.write_hci(&mut writer)
+            .map_err(|_| esp_radio::ble::controller::BleConnectorError::Unknown)?;
+        let len = writer.pos;
+        let frame = &buf[..len];
+        match P::KIND {
+            bt_hci::transport::PacketKind::Cmd => {
+                bt_hci::transport::Transport::write(&self.0, &RawCmdFrame(frame)).await
+            }
+            bt_hci::transport::PacketKind::AclData => {
+                bt_hci::transport::Transport::write(&self.0, &RawAclFrame(frame)).await
+            }
+            bt_hci::transport::PacketKind::SyncData => {
+                bt_hci::transport::Transport::write(&self.0, &RawSyncFrame(frame)).await
+            }
+            bt_hci::transport::PacketKind::Event => {
+                bt_hci::transport::Transport::write(&self.0, &RawEventFrame(frame)).await
+            }
+            bt_hci::transport::PacketKind::IsoData => {
+                bt_hci::transport::Transport::write(&self.0, &RawIsoFrame(frame)).await
+            }
+        }
+    }
 }

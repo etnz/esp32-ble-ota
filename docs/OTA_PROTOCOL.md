@@ -16,20 +16,35 @@ Generated as RFC 4122 UUIDv4 identifiers and exported as public constants in `es
 | **Control Point** | `OTA_CONTROL_POINT_UUID` | `f00ed0e2-d347-4487-a940-00cf0156ecbe` | `be ec 56 01 cf 00 40 a9 87 44 47 d3 e2 d0 0e f0` |
 | **Data** | `OTA_DATA_UUID` | `60c50a14-9076-4a5c-971b-8c502e99aa81` | `81 aa 99 2e 50 8c 1b 97 5c 4a 76 90 14 0a c5 60` |
 | **Device Info** | `OTA_DEVICE_INFO_UUID` | `f52f60c7-a628-4828-a698-6fe63e985b1d` | `1d 5b 98 3e e6 6f 98 a6 28 48 28 a6 c7 60 2f f5` |
+| **Firmware Identity** | `OTA_FIRMWARE_IDENTITY_UUID` | `4869cc8e-ac5f-49e0-b179-f34f24743cd1` | `d1 3c 74 24 4f f3 79 b1 e0 49 5f ac 8e cc 69 48` |
 
 ---
 
-## 2. GAP Advertising (`ble-ota-bootstrap`)
+## 2. Shared Dual-Set Advertising (Legacy + BLE 5 Extended) & Firmware Identity Convention
 
-`ble-ota-bootstrap` emits **only** a standard legacy connectable, scannable advertisement (`ADV_IND` + `SCAN_RSP`) with **no BTHome service data**:
+`ble-ota-bootstrap` and every downstream firmware share one uniform dual-set advertising convention (`ExtendedAdvertisementPair`) under the chip's canonical Public `BD_ADDR`, ensuring compatibility with both **Bluetooth 4.2** passive scanners (e.g., Raspberry Pi Zero 2 W) and **Bluetooth 5.x** scanners / OTA watchers:
 
-- **`ADV_IND` (`21 bytes`):**
-  1. Flags (`0x01`): `0x06` (`LE General Discoverable Mode | BR/EDR Not Supported`)
-  2. Complete List of 128-bit Service UUIDs (`0x07`): `OTA_SERVICE_UUID_BYTES`
-- **`SCAN_RSP` (`15 bytes`):**
-  1. Complete Local Name (`0x09`): `"ESP32-BLE-OTA"`
+### 2.1 Advertising Set 0 — Legacy Connectable & Scannable (`ADV_IND` ≤ 31 B + `SCAN_RSP` ≤ 31 B)
+- **`ADV_IND` (≤ 31 bytes):**
+  1. **Flags (`0x01`, 3 B):** `0x06` (`LE General Discoverable Mode | BR/EDR Not Supported`)
+  2. **Application / Service AD Structures:**
+     - In `ble-ota-bootstrap`: Complete List of 128-bit Service UUIDs (`0x07`) = `OTA_SERVICE_UUID_BYTES` (`18 B`, **no** BTHome service data).
+     - In downstream firmwares: domain-specific telemetry (e.g., BTHome v2 service data `0x16` UUID `0xFCD2`, `7 B`).
+  3. **Compact Firmware Identity (`0xFF`, Manufacturer Specific Data, Company ID `0xFFFF`)** *(when it fits in the remaining `ADV_IND` budget, e.g., `3 + 7 + 21 = 31 B` for `plante`)*:
+     - Wire payload after Company ID `0xFFFF` (LE):
+       `[0x4F ('O'), 0x01 (version), 0x01 (kind=Short), sha256_hex[0..8], fw_name_utf8...]`
+     - `sha256_hex[0..8]`: first **8 lowercase ASCII hex characters** of the running `firmware.bin` SHA-256 (matching `sha256sum firmware.bin`).
+     - `fw_name_utf8`: static UTF-8 firmware archetype name (`"ble-ota-bootstrap"`, `"plante"`, etc.).
+- **`SCAN_RSP` (≤ 31 bytes):**
+  1. **Local Name (`0x09` Complete, or UTF-8-safe `0x08` Shortened if > 29 B):** Device name (`"ESP32-BLE-OTA"` in `ble-ota-bootstrap`; configured device/plant name in downstream firmwares).
+  2. **Compact Firmware Identity (`0xFF`, CID `0xFFFF`)** *(fallback if it did not fit in `ADV_IND` and fits in `SCAN_RSP`)*.
 
-*(Once a downstream application firmware is flashed over BLE, that application defines its own advertising name and optional BTHome payloads while continuing to expose `OtaService` in its GATT table).*
+### 2.2 Advertising Set 1 — BLE 5.0 Extended Scannable (`AUX_SCAN_RSP`, ≤ 251 bytes)
+1. **Full Firmware Identity (`0xFF`, Manufacturer Specific Data, Company ID `0xFFFF`):**
+   - Wire payload after Company ID `0xFFFF` (LE):
+     `[0x4F ('O'), 0x01 (version), 0x02 (kind=Full), sha256_hex[0..64], fw_name_utf8...]`
+   - `sha256_hex[0..64]`: complete **64 lowercase ASCII hex characters** of the running `firmware.bin` SHA-256.
+   - `fw_name_utf8`: static UTF-8 firmware archetype name.
 
 ---
 
@@ -40,10 +55,11 @@ Generated as RFC 4122 UUIDv4 identifiers and exported as public constants in `es
 | **Control Point** | `f00ed0e2-d347-4487-a940-00cf0156ecbe` | `Write`, `Notify` (+ CCCD `0x2902`) | **Encrypted / Bonded** | Commands (`START`, `COMMIT`, `ABORT`) and notifications (`READY`, `CHUNK_ACK`, `COMMIT_OK`, `ERROR`) |
 | **Data** | `60c50a14-9076-4a5c-971b-8c502e99aa81` | `Write Without Response` | **Encrypted / Bonded** | Sequential raw firmware image chunks (up to `ATT_MTU - 3` bytes per packet) |
 | **Device Info** | `f52f60c7-a628-4828-a698-6fe63e985b1d` | `Read` | **Encrypted / Bonded** | 6-byte metadata struct (LE) |
+| **Firmware Identity** | `4869cc8e-ac5f-49e0-b179-f34f24743cd1` | `Read` | **Encrypted / Bonded** | `[sha256: [u8; 32], fw_name_utf8...]` (32-byte raw active-partition SHA-256 + UTF-8 firmware name) |
 
 ### Radio & Throughput Settings
 - **ATT MTU:** Minimum `247 bytes`, supported up to `512 bytes` (`default-packet-pool-mtu-512` enabled in `trouble-host`).
-- **BLE 4.2+ Data Length Extension (DLE):** `OtaGattHandler::on_connect` automatically requests `max_tx_octets = 251`, `max_tx_time = 2120 us`.
+- **BLE 4.2+ Data Length Extension (DLE):** `OtaGattHandler::request_dle` negotiates `max_tx_octets = 251`, `max_tx_time = 2120 us` (call only after link encryption/pairing settles).
 
 ---
 

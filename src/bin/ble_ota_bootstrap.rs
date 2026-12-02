@@ -32,13 +32,14 @@ use static_cell::StaticCell;
 use trouble_host::prelude::*;
 
 use esp32_ble_ota::esp_flash::{
-    EspOtaFlashBackend, SharedFlash, mark_running_firmware_valid, new_shared_flash, software_reset,
+    EspBleTransport, EspOtaFlashBackend, SharedFlash, mark_running_firmware_valid,
+    new_shared_flash, software_reset,
 };
 use esp32_ble_ota::{
-    BOOTSTRAP_DEVICE_NAME, BondStore, BootstrapAdvertisement, ConnectionAuthOutcome,
-    GattDispatchOutcome, MAX_BONDS, OtaEngine, OtaEngineConfig, OtaGattHandler, OtaService,
-    OtaState, OtaStateChannel, PairingConfig, PairingController, REGION_BOND_STORE,
-    monitor_boot_button,
+    BOOTSTRAP_DEVICE_NAME, BOOTSTRAP_FIRMWARE_NAME, BondStore, ConnectionAuthOutcome,
+    ExtendedAdvertisementPair, FirmwareIdentity, GattDispatchOutcome, MAX_BONDS, OtaEngine,
+    OtaEngineConfig, OtaGattHandler, OtaService, OtaState, OtaStateChannel, PairingConfig,
+    PairingController, REGION_BOND_STORE, monitor_boot_button,
 };
 
 esp_app_desc!();
@@ -47,8 +48,8 @@ esp_app_desc!();
 const CONNECTIONS_MAX: usize = 1;
 /// Maximum L2CAP channels (ATT + SMP).
 const L2CAP_CHANNELS_MAX: usize = 2;
-/// Number of advertising sets.
-const ADV_SETS_MAX: usize = 1;
+/// Two BLE 5 Extended Advertising sets: Set 0 connectable (`AUX_ADV_IND`), Set 1 scannable (`AUX_SCAN_RSP`).
+const ADV_SETS_MAX: usize = 2;
 
 static FLASH: StaticCell<SharedFlash<'static>> = StaticCell::new();
 static RESOURCES: StaticCell<
@@ -95,7 +96,22 @@ async fn status_led_task(mut led: Output<'static>, active_low: bool) {
     };
 
     let mut current = OTA_STATE.get();
+    let mut last_logged = current;
     loop {
+        if current != last_logged {
+            match current {
+                OtaState::PairingOpen => {
+                    info!("BOOT long-press detected -> PairingOpen (45s window)");
+                }
+                OtaState::Idle => {
+                    info!("OTA state -> Idle (Locked)");
+                }
+                other => {
+                    info!("OTA state -> {:?}", other);
+                }
+            }
+            last_logged = current;
+        }
         match current {
             OtaState::Idle => {
                 // Brief heartbeat pulse every 2 s.
@@ -224,15 +240,32 @@ async fn main(spawner: Spawner) {
         }
     }
 
-    // Initialize OTA Flash backend and GATT handler.
+    // Initialize OTA Flash backend, compute exact running-partition SHA-256, and create GATT handler.
     let backend = EspOtaFlashBackend::new(shared_flash)
         .await
         .expect("valid ESP-IDF partition table with ota_0, ota_1, and otadata");
-    let mut ota_handler = OtaGattHandler::new(OtaEngine::new(backend, OtaEngineConfig::default()));
+    let (img_len, active_sha256) = backend
+        .compute_active_firmware_sha256()
+        .await
+        .unwrap_or((0, [0u8; 32]));
+    let fw_identity = FirmwareIdentity::new(BOOTSTRAP_FIRMWARE_NAME, active_sha256)
+        .expect("valid bootstrap firmware name");
+    info!(
+        "Active firmware: {} ({} bytes, sha256={:?})",
+        fw_identity.firmware_name(),
+        img_len,
+        core::str::from_utf8(&fw_identity.short_sha256_hex()).unwrap_or("????????")
+    );
+    let mut ota_handler = OtaGattHandler::with_identity(
+        OtaEngine::new(backend, OtaEngineConfig::default()),
+        fw_identity.clone(),
+    );
 
-    // Initialize BLE controller in BLE-only mode.
-    let transport = BleConnector::new(peripherals.BT, Default::default())
-        .expect("BLE radio initialization failed");
+    // Initialize BLE controller in BLE-only mode (wrapped in EspBleTransport for BLE 5 ExtAdv).
+    let transport = EspBleTransport::new(
+        BleConnector::new(peripherals.BT, Default::default())
+            .expect("BLE radio initialization failed"),
+    );
     let controller = ExternalController::<_, 20>::new(transport);
 
     let resources = RESOURCES.init(HostResources::new());
@@ -255,7 +288,8 @@ async fn main(spawner: Spawner) {
     }))
     .expect("bootstrap GATT server initialization failed");
 
-    let adv = BootstrapAdvertisement::build().expect("bootstrap advertising data fits 31 bytes");
+    let ext_adv = ExtendedAdvertisementPair::build_bootstrap(&fw_identity)
+        .expect("bootstrap extended advertising data fits 251 bytes");
 
     let ble_host_fut = async {
         loop {
@@ -266,6 +300,10 @@ async fn main(spawner: Spawner) {
     };
 
     let ota_loop_fut = async {
+        // Give runner.run() a moment to complete initial HCI setup & resolving-list sync
+        // while zero advertising sets are active.
+        Timer::after(Duration::from_millis(100)).await;
+
         loop {
             // Apply any pending >= 10 s bond reset request before advertising.
             if PAIRING.take_bond_reset_request() {
@@ -273,13 +311,12 @@ async fn main(spawner: Spawner) {
             }
 
             let adv_params = AdvertisementParameters::default();
-            let advertiser = match peripheral
-                .advertise(&adv_params, adv.as_advertisement())
-                .await
-            {
+            let sets = ext_adv.as_advertisement_sets(adv_params);
+            let mut handles = AdvertisementSet::handles(&sets);
+            let advertiser = match peripheral.advertise_ext(&sets, &mut handles).await {
                 Ok(a) => a,
                 Err(err) => {
-                    warn!("Advertise error: {:?}", err);
+                    warn!("Extended advertise error: {:?}", err);
                     Timer::after(Duration::from_millis(250)).await;
                     continue;
                 }
@@ -289,12 +326,23 @@ async fn main(spawner: Spawner) {
 
             // Accept incoming connection OR immediately service a >= 10 s bond reset while idle.
             let conn = match select(advertiser.accept(), PAIRING.wait_bond_reset()).await {
-                Either::First(Ok(conn)) => conn,
+                Either::First(Ok(conn)) => {
+                    // Stop any remaining non-connectable extended advertising set (Set 1)
+                    // immediately so controller resolving-list updates during pairing never hit
+                    // HCI Command Disallowed (0x0C).
+                    let _ = stack
+                        .command(bt_hci::cmd::le::LeSetExtAdvEnable::new(false, &[]))
+                        .await;
+                    conn
+                }
                 Either::First(Err(err)) => {
                     warn!("Accept error: {:?}", err);
                     continue;
                 }
                 Either::Second(()) => {
+                    let _ = stack
+                        .command(bt_hci::cmd::le::LeSetExtAdvEnable::new(false, &[]))
+                        .await;
                     perform_bond_reset(shared_flash, &mut bond_store, &stack).await;
                     continue;
                 }
@@ -361,6 +409,16 @@ async fn main(spawner: Spawner) {
                     }
                     Either::First(GattConnectionEvent::PairingFailed(err)) => {
                         warn!("Pairing failed: {:?}", err);
+                    }
+                    Either::First(GattConnectionEvent::BondLost) => {
+                        warn!("Peer lost its bond (hold BOOT 3-9s to re-pair, or >=10s to wipe all bonds)");
+                    }
+                    Either::First(GattConnectionEvent::Encrypted { security_level, bond }) => {
+                        info!(
+                            "Link encrypted: {:?} (bonded={})",
+                            security_level,
+                            bond.is_some()
+                        );
                     }
                     Either::First(GattConnectionEvent::Gatt { event }) => {
                         if let GattDispatchOutcome::Handled {

@@ -9,6 +9,7 @@ use embedded_storage::nor_flash::NorFlash;
 use trouble_host::prelude::*;
 
 use crate::bond_store::{BondStore, BondStoreError};
+use crate::identity::{FirmwareIdentity, MAX_GATT_IDENTITY_LEN};
 use crate::ota_engine::{OtaEngine, OtaFlashBackend};
 use crate::pairing::{PairingController, PeerAuthorization};
 use crate::protocol::{
@@ -80,15 +81,18 @@ impl BootstrapAdvertisement {
 
 #[allow(missing_docs)]
 mod service_def {
+    use heapless::Vec;
     use trouble_host::prelude::*;
 
+    use crate::identity::MAX_GATT_IDENTITY_LEN;
     use crate::protocol::DEVICE_INFO_LEN;
     use crate::uuids::{
-        OTA_CONTROL_POINT_UUID, OTA_DATA_UUID, OTA_DEVICE_INFO_UUID, OTA_SERVICE_UUID,
+        OTA_CONTROL_POINT_UUID, OTA_DATA_UUID, OTA_DEVICE_INFO_UUID, OTA_FIRMWARE_IDENTITY_UUID,
+        OTA_SERVICE_UUID,
     };
 
-    /// Static `trouble-host` GATT service exposing the OTA Control Point, Data, and Device Info
-    /// characteristics, all requiring an encrypted/bonded link.
+    /// Static `trouble-host` GATT service exposing the OTA Control Point, Data, Device Info, and
+    /// Firmware Identity characteristics, all requiring an encrypted/bonded link.
     ///
     /// Embed this struct directly inside a downstream `#[gatt_server]` definition:
     ///
@@ -113,6 +117,10 @@ mod service_def {
         /// Read-only OTA metadata: `[protocol_version: u8, active_slot: u8, max_slot_size: u32 LE]`.
         #[characteristic(uuid = OTA_DEVICE_INFO_UUID, read, permissions(encrypted))]
         pub device_info: [u8; DEVICE_INFO_LEN],
+
+        /// Read-only running firmware identity: `[sha256: [u8; 32], fw_name_utf8...]`.
+        #[characteristic(uuid = OTA_FIRMWARE_IDENTITY_UUID, read, permissions(encrypted))]
+        pub firmware_identity: Vec<u8, MAX_GATT_IDENTITY_LEN>,
     }
 }
 
@@ -144,12 +152,35 @@ pub enum ConnectionAuthOutcome {
 /// `trouble-host` application.
 pub struct OtaGattHandler<B> {
     engine: OtaEngine<B>,
+    identity: Option<FirmwareIdentity>,
 }
 
 impl<B: OtaFlashBackend> OtaGattHandler<B> {
-    /// Wrap an [`OtaEngine`] in a GATT event handler.
+    /// Wrap an [`OtaEngine`] in a GATT event handler without a cached [`FirmwareIdentity`].
     pub const fn new(engine: OtaEngine<B>) -> Self {
-        Self { engine }
+        Self {
+            engine,
+            identity: None,
+        }
+    }
+
+    /// Wrap an [`OtaEngine`] together with the running [`FirmwareIdentity`] exposed over the
+    /// `OTA_FIRMWARE_IDENTITY_UUID` GATT characteristic.
+    pub const fn with_identity(engine: OtaEngine<B>, identity: FirmwareIdentity) -> Self {
+        Self {
+            engine,
+            identity: Some(identity),
+        }
+    }
+
+    /// Set or update the [`FirmwareIdentity`] served on the `OTA_FIRMWARE_IDENTITY_UUID` characteristic.
+    pub fn set_identity(&mut self, identity: FirmwareIdentity) {
+        self.identity = Some(identity);
+    }
+
+    /// Inspect the configured [`FirmwareIdentity`], if any.
+    pub fn identity(&self) -> Option<&FirmwareIdentity> {
+        self.identity.as_ref()
     }
 
     /// Borrow the underlying [`OtaEngine`].
@@ -172,35 +203,42 @@ impl<B: OtaFlashBackend> OtaGattHandler<B> {
     pub async fn on_connect<C, P>(
         &mut self,
         conn: &GattConnection<'_, '_, P>,
-        stack: &Stack<'_, C, P>,
+        _stack: &Stack<'_, C, P>,
         bond_store: &BondStore,
         pairing: &PairingController,
         now: Instant,
     ) -> ConnectionAuthOutcome
     where
-        C: Controller
-            + bt_hci::controller::ControllerCmdSync<bt_hci::cmd::le::LeSetDataLength>
-            + bt_hci::controller::ControllerCmdSync<bt_hci::cmd::le::LeReadLocalSupportedFeatures>,
+        C: Controller,
         P: PacketPool,
     {
         let raw = conn.raw();
         let peer_addr = raw.peer_address();
         let is_bonded = raw.is_bonded_peer() || bond_store.contains_address(&peer_addr);
+        let pairing_open = pairing.is_pairing_open(now);
 
         match pairing.authorize_peer(is_bonded, now) {
             PeerAuthorization::AllowedBonded => {
-                let _ = raw.set_bondable(false);
-                // Request BLE 4.2+ DLE (251 octets / 2120 us) for high-throughput OTA transfers.
-                let _ = raw
-                    .update_data_length(stack, DLE_MAX_OCTETS, DLE_MAX_TIME_US)
-                    .await;
-                ConnectionAuthOutcome::Authorized(PeerAuthorization::AllowedBonded)
+                // If the user explicitly opened PairingOpen (e.g., phone deleted its bond and is
+                // re-bonding), enable bondable + request security so the peer can re-pair and
+                // update its existing record in bond_store.
+                // Note: Defer BLE 4.2+ DLE (`request_dle`) until AFTER encryption is established
+                // so LL_LENGTH_REQ never races LL_ENC_REQ on ESP32-C3 (which can cause MIC Failure).
+                let _ = raw.set_bondable(pairing_open);
+                if pairing_open {
+                    let _ = raw.request_security();
+                }
+                ConnectionAuthOutcome::Authorized(if pairing_open {
+                    PeerAuthorization::AllowedForPairing
+                } else {
+                    PeerAuthorization::AllowedBonded
+                })
             }
             PeerAuthorization::AllowedForPairing => {
                 let _ = raw.set_bondable(true);
-                let _ = raw
-                    .update_data_length(stack, DLE_MAX_OCTETS, DLE_MAX_TIME_US)
-                    .await;
+                // Proactively send an SMP Security Request so centrals (nRF Connect, Android,
+                // iOS, BlueZ) immediately initiate pairing/bonding upon connecting.
+                let _ = raw.request_security();
                 ConnectionAuthOutcome::Authorized(PeerAuthorization::AllowedForPairing)
             }
             PeerAuthorization::Rejected => {
@@ -208,6 +246,25 @@ impl<B: OtaFlashBackend> OtaGattHandler<B> {
                 ConnectionAuthOutcome::RejectedAndDisconnected
             }
         }
+    }
+
+    /// Negotiate BLE 4.2+ Data Length Extension (`251` octets / `2120 us`) for high-throughput OTA.
+    ///
+    /// Call this after `GattConnectionEvent::Encrypted` or `GattConnectionEvent::PairingComplete`
+    /// so `LL_LENGTH_REQ` does not race link-layer encryption startup.
+    pub async fn request_dle<C, P>(
+        conn: &GattConnection<'_, '_, P>,
+        stack: &Stack<'_, C, P>,
+    ) where
+        C: Controller
+            + bt_hci::controller::ControllerCmdSync<bt_hci::cmd::le::LeSetDataLength>
+            + bt_hci::controller::ControllerCmdSync<bt_hci::cmd::le::LeReadLocalSupportedFeatures>,
+        P: PacketPool,
+    {
+        let _ = conn
+            .raw()
+            .update_data_length(stack, DLE_MAX_OCTETS, DLE_MAX_TIME_US)
+            .await;
     }
 
     /// Persist a newly completed BLE bond into `bond_store` and automatically close `PairingOpen`.
@@ -248,6 +305,7 @@ impl<B: OtaFlashBackend> OtaGattHandler<B> {
         handle == service.control_point.handle
             || handle == service.data.handle
             || handle == service.device_info.handle
+            || handle == service.firmware_identity.handle
     }
 
     /// Process a [`GattEvent`] belonging to [`OtaService`].
@@ -285,7 +343,8 @@ impl<B: OtaFlashBackend> OtaGattHandler<B> {
                 match self.engine.device_info() {
                     Ok(info) => {
                         let encoded = info.encode();
-                        if let Ok(reply) = read_ev.accept_unprocessed(&encoded) {
+                        let _ = conn.set(&service.device_info, &encoded);
+                        if let Ok(reply) = read_ev.accept() {
                             reply.send().await;
                         }
                     }
@@ -294,6 +353,42 @@ impl<B: OtaFlashBackend> OtaGattHandler<B> {
                             reply.send().await;
                         }
                     }
+                }
+                GattDispatchOutcome::Handled {
+                    should_reboot: false,
+                }
+            }
+
+            GattEvent::Read(read_ev) if read_ev.handle() == service.firmware_identity.handle => {
+                if !is_encrypted_and_bonded {
+                    if let Ok(reply) = read_ev.reject(AttErrorCode::INSUFFICIENT_AUTHENTICATION) {
+                        reply.send().await;
+                    }
+                    return GattDispatchOutcome::Handled {
+                        should_reboot: false,
+                    };
+                }
+
+                if let Some(ref identity) = self.identity {
+                    let mut buf = [0u8; MAX_GATT_IDENTITY_LEN];
+                    match identity.encode_gatt_value(&mut buf) {
+                        Ok(len) => {
+                            let mut val: heapless::Vec<u8, MAX_GATT_IDENTITY_LEN> =
+                                heapless::Vec::new();
+                            let _ = val.extend_from_slice(&buf[..len]);
+                            let _ = conn.set(&service.firmware_identity, &val);
+                            if let Ok(reply) = read_ev.accept() {
+                                reply.send().await;
+                            }
+                        }
+                        Err(_) => {
+                            if let Ok(reply) = read_ev.reject(AttErrorCode::UNLIKELY_ERROR) {
+                                reply.send().await;
+                            }
+                        }
+                    }
+                } else if let Ok(reply) = read_ev.reject(AttErrorCode::ATTRIBUTE_NOT_FOUND) {
+                    reply.send().await;
                 }
                 GattDispatchOutcome::Handled {
                     should_reboot: false,

@@ -9,6 +9,7 @@
 //! | Control Point        | `f00ed0e2-d347-4487-a940-00cf0156ecbe`     |
 //! | Data                 | `60c50a14-9076-4a5c-971b-8c502e99aa81`     |
 //! | Device Info          | `f52f60c7-a628-4828-a698-6fe63e985b1d`     |
+//! | Firmware Identity    | `4869cc8e-ac5f-49e0-b179-f34f24743cd1`     |
 
 use trouble_host::prelude::Uuid;
 
@@ -23,6 +24,11 @@ pub const OTA_DATA_UUID_STR: &str = "60c50a14-9076-4a5c-971b-8c502e99aa81";
 
 /// Canonical RFC 4122 string for the OTA Device Info characteristic UUID.
 pub const OTA_DEVICE_INFO_UUID_STR: &str = "f52f60c7-a628-4828-a698-6fe63e985b1d";
+
+/// Canonical RFC 4122 string for the OTA Firmware Identity characteristic UUID.
+///
+/// Exposes the full 32-byte active-partition SHA-256 digest followed by the UTF-8 firmware name.
+pub const OTA_FIRMWARE_IDENTITY_UUID_STR: &str = "4869cc8e-ac5f-49e0-b179-f34f24743cd1";
 
 /// BLE wire-order (Little-Endian) 16-byte representation of [`OTA_SERVICE_UUID_STR`].
 ///
@@ -52,6 +58,13 @@ pub const OTA_DEVICE_INFO_UUID_BYTES: [u8; 16] = [
     0x1d, 0x5b, 0x98, 0x3e, 0xe6, 0x6f, 0x98, 0xa6, 0x28, 0x48, 0x28, 0xa6, 0xc7, 0x60, 0x2f, 0xf5,
 ];
 
+/// BLE wire-order (Little-Endian) 16-byte representation of [`OTA_FIRMWARE_IDENTITY_UUID_STR`].
+///
+/// Big-endian: `48 69 cc 8e ac 5f 49 e0 b1 79 f3 4f 24 74 3c d1`
+pub const OTA_FIRMWARE_IDENTITY_UUID_BYTES: [u8; 16] = [
+    0xd1, 0x3c, 0x74, 0x24, 0x4f, 0xf3, 0x79, 0xb1, 0xe0, 0x49, 0x5f, 0xac, 0x8e, 0xcc, 0x69, 0x48,
+];
+
 /// `trouble-host` 128-bit UUID for the OTA Primary Service.
 pub const OTA_SERVICE_UUID: Uuid = Uuid::new_long(OTA_SERVICE_UUID_BYTES);
 
@@ -63,3 +76,6 @@ pub const OTA_DATA_UUID: Uuid = Uuid::new_long(OTA_DATA_UUID_BYTES);
 
 /// `trouble-host` 128-bit UUID for the OTA Device Info characteristic.
 pub const OTA_DEVICE_INFO_UUID: Uuid = Uuid::new_long(OTA_DEVICE_INFO_UUID_BYTES);
+
+/// `trouble-host` 128-bit UUID for the OTA Firmware Identity characteristic.
+pub const OTA_FIRMWARE_IDENTITY_UUID: Uuid = Uuid::new_long(OTA_FIRMWARE_IDENTITY_UUID_BYTES);

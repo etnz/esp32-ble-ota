@@ -31,6 +31,7 @@ pub mod bond_store;
 #[cfg(feature = "esp")]
 pub mod esp_flash;
 pub mod gatt;
+pub mod identity;
 pub mod ota_engine;
 pub mod pairing;
 pub mod partitions;
@@ -41,6 +42,13 @@ pub mod uuids;
 pub use bond_store::{BondStore, BondStoreError, UpsertOutcome};
 pub use gatt::{
     BootstrapAdvertisement, ConnectionAuthOutcome, GattDispatchOutcome, OtaGattHandler, OtaService,
+};
+pub use identity::{
+    BOOTSTRAP_FIRMWARE_NAME, DecodedIdentity, EXT_ADV_MAX_LEN, ExtendedAdvertisementPair,
+    FULL_SHA256_HEX_LEN, FirmwareIdentity, IDENTITY_COMPANY_ID, IDENTITY_KIND_FULL,
+    IDENTITY_KIND_SHORT, IDENTITY_MAGIC, IDENTITY_VERSION, IdentityError, ImageHashError,
+    MAX_FIRMWARE_NAME_LEN, MAX_GATT_IDENTITY_LEN, SHORT_SHA256_HEX_LEN,
+    compute_partition_image_sha256, parse_esp_image_total_len,
 };
 pub use ota_engine::{ControlOutcome, OtaEngine, OtaEngineConfig, OtaFlashBackend};
 pub use pairing::{
@@ -61,6 +69,7 @@ pub use state::{OtaState, OtaStateChannel, OtaStateReceiver, OtaStateSender};
 pub use uuids::{
     OTA_CONTROL_POINT_UUID, OTA_CONTROL_POINT_UUID_BYTES, OTA_CONTROL_POINT_UUID_STR,
     OTA_DATA_UUID, OTA_DATA_UUID_BYTES, OTA_DATA_UUID_STR, OTA_DEVICE_INFO_UUID,
-    OTA_DEVICE_INFO_UUID_BYTES, OTA_DEVICE_INFO_UUID_STR, OTA_SERVICE_UUID,
+    OTA_DEVICE_INFO_UUID_BYTES, OTA_DEVICE_INFO_UUID_STR, OTA_FIRMWARE_IDENTITY_UUID,
+    OTA_FIRMWARE_IDENTITY_UUID_BYTES, OTA_FIRMWARE_IDENTITY_UUID_STR, OTA_SERVICE_UUID,
     OTA_SERVICE_UUID_BYTES, OTA_SERVICE_UUID_STR,
 };

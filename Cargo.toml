@@ -25,12 +25,15 @@ esp = [
     "dep:esp-storage",
     "dep:esp-radio",
     "dep:esp-rtos",
+    "dep:embedded-io",
+    "dep:embedded-io-async",
 ]
 
 # Enables the standalone `ble-ota-bootstrap` firmware binary dependencies.
 bootstrap = [
     "esp",
     "esp-hal/rt",
+    "trouble-host/log",
     "dep:esp-alloc",
     "dep:esp-backtrace",
     "dep:esp-println",
@@ -104,9 +107,11 @@ serde = { version = "1.0", default-features = false, features = ["derive"] }
 postcard = "1.1"
 bt-hci = "0.10"
 static_cell = "2.1"
-trouble-host = { version = "0.8", default-features = false, features = ["default-packet-pool", "default-packet-pool-mtu-512", "gatt", "peripheral", "security", "derive", "serde"] }
+trouble-host = { version = "0.8", default-features = false, features = ["default-packet-pool", "default-packet-pool-mtu-512", "extended-advertising", "gatt", "peripheral", "security", "derive", "serde"] }
 
 # Optional ESP32 hardware stack (activated via chip features)
+embedded-io = { version = "0.7", optional = true }
+embedded-io-async = { version = "0.7", optional = true }
 esp-hal = { version = "1.2", optional = true, features = ["unstable"] }
 esp-bootloader-esp-idf = { version = "0.6", optional = true, features = ["embedded-storage"] }
 esp-storage = { version = "0.10", optional = true, features = ["embedded-storage", "bytewise-read", "critical-section"] }
