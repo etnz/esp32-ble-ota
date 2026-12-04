@@ -13,7 +13,7 @@ use trouble_host::prelude::*;
 
 use crate::partitions::{FLASH_SECTOR_SIZE, align_up_word};
 use crate::protocol::BOOTSTRAP_DEVICE_NAME;
-use crate::uuids::OTA_SERVICE_UUID_BYTES;
+use crate::uuid::OTA_SERVICE_UUID_BYTES;
 
 /// Canonical firmware archetype name broadcast by `ble-ota-bootstrap`.
 pub const BOOTSTRAP_FIRMWARE_NAME: &str = "ble-ota-bootstrap";

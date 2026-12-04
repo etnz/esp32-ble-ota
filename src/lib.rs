@@ -8,7 +8,8 @@
 //!
 //! ## Architecture Overview
 //!
-//! - [`uuids`]: Developer-generated 128-bit UUIDv4 constants for the OTA GATT profile.
+//! - [`uuid`]: Developer-generated 128-bit UUIDv4 constants and co-located `0x2901` / `0x2904`
+//!   descriptor metadata for the OTA GATT profile.
 //! - [`partitions`]: Standard ESPHome / Arduino-ESP32 4 MB Flash memory map matching `partitions.csv`
 //!   and ESP-IDF `chip_id` constants.
 //! - [`protocol`]: Resumable, CRC-checked 4 KB windowed wire protocol v2 codecs (`START`,
@@ -38,14 +39,9 @@ pub mod otadata;
 pub mod partitions;
 pub mod protocol;
 pub mod state;
-pub mod uuids;
+pub mod uuid;
 
-pub use gatt::{
-    GATT_FORMAT_STRUCT, GATT_FORMAT_UINT16, GATT_FORMAT_UTF8S, GATT_NAMESPACE_BT_SIG,
-    GATT_UNIT_UNITLESS, GattDispatchOutcome, OtaGattHandler, OtaService,
-    PRESENTATION_FORMAT_STRUCT, PRESENTATION_FORMAT_UINT16, PRESENTATION_FORMAT_UTF8S,
-    presentation_format,
-};
+pub use gatt::{GattDispatchOutcome, OtaGattHandler, OtaService};
 pub use identity::{
     BOOTSTRAP_FIRMWARE_NAME, DecodedIdentity, ESP_IMAGE_CHECKSUM_MAGIC, ESP_IMAGE_HASH_TRAILER_LEN,
     ESP_IMAGE_HEADER_LEN, ESP_IMAGE_HEADER_MAGIC, ESP_IMAGE_MAX_SEGMENTS,
@@ -71,10 +67,14 @@ pub use protocol::{
     PROTOCOL_VERSION, WINDOW_SIZE, crc32_ieee,
 };
 pub use state::{OtaState, OtaStateChannel, OtaStateReceiver, OtaStateSender};
-pub use uuids::{
-    OTA_CONTROL_POINT_UUID, OTA_CONTROL_POINT_UUID_BYTES, OTA_CONTROL_POINT_UUID_STR,
-    OTA_DATA_UUID, OTA_DATA_UUID_BYTES, OTA_DATA_UUID_STR, OTA_DEVICE_INFO_UUID,
-    OTA_DEVICE_INFO_UUID_BYTES, OTA_DEVICE_INFO_UUID_STR, OTA_FIRMWARE_IDENTITY_UUID,
-    OTA_FIRMWARE_IDENTITY_UUID_BYTES, OTA_FIRMWARE_IDENTITY_UUID_STR, OTA_SERVICE_UUID,
-    OTA_SERVICE_UUID_BYTES, OTA_SERVICE_UUID_STR,
+pub use uuid::{
+    GATT_FORMAT_STRUCT, GATT_FORMAT_UINT16, GATT_FORMAT_UTF8S, GATT_NAMESPACE_BT_SIG,
+    GATT_UNIT_UNITLESS, OTA_CONTROL_POINT_DESC, OTA_CONTROL_POINT_FORMAT, OTA_CONTROL_POINT_UUID,
+    OTA_CONTROL_POINT_UUID_BYTES, OTA_CONTROL_POINT_UUID_STR, OTA_DATA_DESC, OTA_DATA_FORMAT,
+    OTA_DATA_UUID, OTA_DATA_UUID_BYTES, OTA_DATA_UUID_STR, OTA_DEVICE_INFO_DESC,
+    OTA_DEVICE_INFO_FORMAT, OTA_DEVICE_INFO_UUID, OTA_DEVICE_INFO_UUID_BYTES,
+    OTA_DEVICE_INFO_UUID_STR, OTA_FIRMWARE_IDENTITY_DESC, OTA_FIRMWARE_IDENTITY_FORMAT,
+    OTA_FIRMWARE_IDENTITY_UUID, OTA_FIRMWARE_IDENTITY_UUID_BYTES, OTA_FIRMWARE_IDENTITY_UUID_STR,
+    OTA_SERVICE_UUID, OTA_SERVICE_UUID_BYTES, OTA_SERVICE_UUID_STR, PRESENTATION_FORMAT_STRUCT,
+    PRESENTATION_FORMAT_UINT16, PRESENTATION_FORMAT_UTF8S, presentation_format,
 };

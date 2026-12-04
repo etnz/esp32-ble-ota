@@ -14,58 +14,23 @@ use crate::protocol::{
 };
 use crate::state::OtaStateChannel;
 
-/// Bluetooth SIG Presentation Format (`0x2904`) type code: unsigned 16-bit integer (`uint16`).
-pub const GATT_FORMAT_UINT16: u8 = 0x06;
-/// Bluetooth SIG Presentation Format (`0x2904`) type code: UTF-8 string (`utf8s`).
-pub const GATT_FORMAT_UTF8S: u8 = 0x19;
-/// Bluetooth SIG Presentation Format (`0x2904`) type code: opaque structure (`struct`).
-pub const GATT_FORMAT_STRUCT: u8 = 0x1B;
-/// Bluetooth SIG Unit UUID (`0x2700`): unitless.
-pub const GATT_UNIT_UNITLESS: u16 = 0x2700;
-/// Bluetooth SIG Assigned Numbers namespace identifier (`0x01`).
-pub const GATT_NAMESPACE_BT_SIG: u8 = 0x01;
-
-/// Build a standard 7-byte Bluetooth SIG Characteristic Presentation Format (`0x2904`) value:
-/// `[format, exponent, unit_lo, unit_hi, namespace=0x01, desc_lo=0x00, desc_hi=0x00]`.
-pub const fn presentation_format(format: u8, exponent: i8, unit: u16) -> [u8; 7] {
-    let unit_le = unit.to_le_bytes();
-    [
-        format,
-        exponent as u8,
-        unit_le[0],
-        unit_le[1],
-        GATT_NAMESPACE_BT_SIG,
-        0x00,
-        0x00,
-    ]
-}
-
-/// Standard 7-byte `0x2904` Presentation Format for an opaque binary structure (`struct`, unitless).
-pub const PRESENTATION_FORMAT_STRUCT: [u8; 7] =
-    presentation_format(GATT_FORMAT_STRUCT, 0, GATT_UNIT_UNITLESS);
-/// Standard 7-byte `0x2904` Presentation Format for a UTF-8 string (`utf8s`, unitless).
-pub const PRESENTATION_FORMAT_UTF8S: [u8; 7] =
-    presentation_format(GATT_FORMAT_UTF8S, 0, GATT_UNIT_UNITLESS);
-/// Standard 7-byte `0x2904` Presentation Format for an unsigned 16-bit integer (`uint16`, unitless).
-pub const PRESENTATION_FORMAT_UINT16: [u8; 7] =
-    presentation_format(GATT_FORMAT_UINT16, 0, GATT_UNIT_UNITLESS);
-
 #[allow(missing_docs)]
 mod service_def {
     use heapless::Vec;
     use trouble_host::prelude::*;
 
-    use super::PRESENTATION_FORMAT_STRUCT;
     use crate::identity::MAX_GATT_IDENTITY_LEN;
     use crate::protocol::DEVICE_INFO_LEN;
-    use crate::uuids::{
-        OTA_CONTROL_POINT_UUID, OTA_DATA_UUID, OTA_DEVICE_INFO_UUID, OTA_FIRMWARE_IDENTITY_UUID,
-        OTA_SERVICE_UUID,
+    use crate::uuid::{
+        OTA_CONTROL_POINT_DESC, OTA_CONTROL_POINT_FORMAT, OTA_CONTROL_POINT_UUID, OTA_DATA_DESC,
+        OTA_DATA_FORMAT, OTA_DATA_UUID, OTA_DEVICE_INFO_DESC, OTA_DEVICE_INFO_FORMAT,
+        OTA_DEVICE_INFO_UUID, OTA_FIRMWARE_IDENTITY_DESC, OTA_FIRMWARE_IDENTITY_FORMAT,
+        OTA_FIRMWARE_IDENTITY_UUID, OTA_SERVICE_UUID,
     };
 
     /// Static `trouble-host` GATT service exposing the OTA Control Point, Data, Device Info, and
     /// Firmware Identity characteristics with open access (no pairing/bonding required) and
-    /// `0x2901` User Description + `0x2904` Presentation Format descriptors on every characteristic.
+    /// `0x2901` User Description + `0x2904` Presentation Format descriptors co-located in [`crate::uuid`].
     ///
     /// Embed this struct directly inside a downstream `#[gatt_server]` definition:
     ///
@@ -84,8 +49,8 @@ mod service_def {
         /// Note: backed by a tiny attribute slot because [`crate::OtaGattHandler`] reads the
         /// incoming ATT payload via `with_data` + `accept_unprocessed` to avoid duplicating a
         /// 40-byte buffer in the static GATT table.
-        #[descriptor(uuid = descriptors::CHARACTERISTIC_USER_DESCRIPTION, read, type = &'static str, value = "OTA Control Point")]
-        #[descriptor(uuid = descriptors::CHARACTERISTIC_PRESENTATION_FORMAT, read, type = &'static [u8], value = &PRESENTATION_FORMAT_STRUCT)]
+        #[descriptor(uuid = descriptors::CHARACTERISTIC_USER_DESCRIPTION, read, type = &'static str, value = OTA_CONTROL_POINT_DESC)]
+        #[descriptor(uuid = descriptors::CHARACTERISTIC_PRESENTATION_FORMAT, read, type = &'static [u8], value = &OTA_CONTROL_POINT_FORMAT)]
         #[characteristic(uuid = OTA_CONTROL_POINT_UUID, write, notify)]
         pub control_point: [u8; 8],
 
@@ -93,20 +58,20 @@ mod service_def {
         ///
         /// Note: backed by a 1-byte attribute slot because [`crate::OtaGattHandler`] copies
         /// incoming chunks directly into the 4 KB OTA window via `with_data` + `accept_unprocessed`.
-        #[descriptor(uuid = descriptors::CHARACTERISTIC_USER_DESCRIPTION, read, type = &'static str, value = "OTA Data")]
-        #[descriptor(uuid = descriptors::CHARACTERISTIC_PRESENTATION_FORMAT, read, type = &'static [u8], value = &PRESENTATION_FORMAT_STRUCT)]
+        #[descriptor(uuid = descriptors::CHARACTERISTIC_USER_DESCRIPTION, read, type = &'static str, value = OTA_DATA_DESC)]
+        #[descriptor(uuid = descriptors::CHARACTERISTIC_PRESENTATION_FORMAT, read, type = &'static [u8], value = &OTA_DATA_FORMAT)]
         #[characteristic(uuid = OTA_DATA_UUID, write_without_response)]
         pub data: [u8; 1],
 
         /// Read-only OTA metadata: `[protocol_version: u8, active_slot: u8, max_slot_size: u32 LE]`.
-        #[descriptor(uuid = descriptors::CHARACTERISTIC_USER_DESCRIPTION, read, type = &'static str, value = "OTA Device Info")]
-        #[descriptor(uuid = descriptors::CHARACTERISTIC_PRESENTATION_FORMAT, read, type = &'static [u8], value = &PRESENTATION_FORMAT_STRUCT)]
+        #[descriptor(uuid = descriptors::CHARACTERISTIC_USER_DESCRIPTION, read, type = &'static str, value = OTA_DEVICE_INFO_DESC)]
+        #[descriptor(uuid = descriptors::CHARACTERISTIC_PRESENTATION_FORMAT, read, type = &'static [u8], value = &OTA_DEVICE_INFO_FORMAT)]
         #[characteristic(uuid = OTA_DEVICE_INFO_UUID, read)]
         pub device_info: [u8; DEVICE_INFO_LEN],
 
         /// Read-only running firmware identity: `[sha256: [u8; 32], fw_name_utf8...]`.
-        #[descriptor(uuid = descriptors::CHARACTERISTIC_USER_DESCRIPTION, read, type = &'static str, value = "OTA Firmware Identity")]
-        #[descriptor(uuid = descriptors::CHARACTERISTIC_PRESENTATION_FORMAT, read, type = &'static [u8], value = &PRESENTATION_FORMAT_STRUCT)]
+        #[descriptor(uuid = descriptors::CHARACTERISTIC_USER_DESCRIPTION, read, type = &'static str, value = OTA_FIRMWARE_IDENTITY_DESC)]
+        #[descriptor(uuid = descriptors::CHARACTERISTIC_PRESENTATION_FORMAT, read, type = &'static [u8], value = &OTA_FIRMWARE_IDENTITY_FORMAT)]
         #[characteristic(uuid = OTA_FIRMWARE_IDENTITY_UUID, read)]
         pub firmware_identity: Vec<u8, MAX_GATT_IDENTITY_LEN>,
     }

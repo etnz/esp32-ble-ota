@@ -5,7 +5,7 @@ A `#![no_std]` Rust crate built on **Embassy** and **`trouble-host`** providing 
 ## Deliverables
 
 1. **Library (`esp32_ble_ota`)** — Reusable `#![no_std]` crate exposing:
-   - Static open-access `trouble-host` GATT service (`OtaService`) and exported 128-bit UUIDv4 constants (`uuids`).
+   - Static open-access `trouble-host` GATT service (`OtaService`) and single-file GATT UUID + `0x2901`/`0x2904` metadata registry (`uuid`).
    - Protocol v2 resumable, CRC-32-checked 4 KB windowed OTA transfer engine (`ota_engine`, `protocol`) with lazy per-sector Flash erase, instant `WINDOW_NAK` single-window retry, disconnect resume, and automatic BLE 4.2+ DLE (`251` octets) negotiation.
    - Full ESP-IDF application binary validation (`identity::validate_esp_image`) verifying magic `0xE9`, target `chip_id`, segment alignment/bounds, XOR checksum, and appended SHA-256 body hash trailer before switching slots.
    - Dynamic on-Flash partition table discovery (`ota_0`, `ota_1`, `otadata`, `nvs`), atomic single-write `otadata` switching (`otadata`), and full rollback lifecycle helpers (`running_ota_state`, `is_pending_verify`, `mark_running_firmware_valid`, `mark_running_firmware_invalid_and_reboot`).
@@ -80,7 +80,7 @@ espflash save-image --chip esp32c3 \
 
 ## Running Host Tests
 
-All hardware-independent modules (`uuids`, `partitions`, `otadata`, `protocol`, `state`, `identity`, `ota_engine`, `gatt`) run natively on the host against a 4 MB NOR Flash simulator:
+All hardware-independent modules (`uuid`, `partitions`, `otadata`, `protocol`, `state`, `identity`, `ota_engine`, `gatt`) run natively on the host against a 4 MB NOR Flash simulator:
 
 ```bash
 cargo test

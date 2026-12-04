@@ -28,9 +28,10 @@ use esp32_ble_ota::protocol::{
     PROTOCOL_VERSION, WINDOW_SIZE, crc32_ieee,
 };
 use esp32_ble_ota::state::{OtaState, OtaStateChannel};
-use esp32_ble_ota::uuids::{
-    OTA_CONTROL_POINT_UUID_BYTES, OTA_CONTROL_POINT_UUID_STR, OTA_DATA_UUID_BYTES,
-    OTA_DATA_UUID_STR, OTA_DEVICE_INFO_UUID_BYTES, OTA_DEVICE_INFO_UUID_STR,
+use esp32_ble_ota::uuid::{
+    OTA_CONTROL_POINT_DESC, OTA_CONTROL_POINT_UUID_BYTES, OTA_CONTROL_POINT_UUID_STR,
+    OTA_DATA_DESC, OTA_DATA_UUID_BYTES, OTA_DATA_UUID_STR, OTA_DEVICE_INFO_DESC,
+    OTA_DEVICE_INFO_UUID_BYTES, OTA_DEVICE_INFO_UUID_STR, OTA_FIRMWARE_IDENTITY_DESC,
     OTA_FIRMWARE_IDENTITY_UUID_BYTES, OTA_FIRMWARE_IDENTITY_UUID_STR, OTA_SERVICE_UUID_BYTES,
     OTA_SERVICE_UUID_STR,
 };
@@ -374,6 +375,16 @@ fn uuids_are_valid_distinct_v4_and_match_le_bytes() {
         for j in (i + 1)..pairs.len() {
             assert_ne!(pairs[i].1, pairs[j].1, "Duplicate UUID generated!");
         }
+    }
+
+    // All 0x2901 User Descriptions fit in a single default ATT Read Response (<= 22 bytes).
+    for desc in [
+        OTA_CONTROL_POINT_DESC,
+        OTA_DATA_DESC,
+        OTA_DEVICE_INFO_DESC,
+        OTA_FIRMWARE_IDENTITY_DESC,
+    ] {
+        assert!(!desc.is_empty() && desc.len() <= 22, "0x2901 desc too long: {desc:?}");
     }
 }
 
