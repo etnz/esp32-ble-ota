@@ -1,19 +1,18 @@
-# Canonical 4 MB Flash Partition Table for esp32-ble-ota
+# Standard ESPHome (ESP-IDF) Compatible 4 MB OTA Partition Table
 # Compatible across the BLE-capable ESP32 family (ESP32-C3, ESP32-C6, ESP32-S3, ESP32-C2, ESP32-H2).
 #
 # Memory layout summary (4 MB = 0x00400000):
 #   0x000000 - 0x007FFF : 2nd-stage bootloader (32 KB)
 #   0x008000 - 0x008FFF : Partition table (4 KB)
-#   0x009000 - 0x00AFFF : otadata (8 KB, 2 sectors — atomic A/B boot slot selection)
-#   0x00B000 - 0x00FFFF : Reserved alignment gap (20 KB) for 64 KB MMU app alignment
-#   0x010000 - 0x1FFFFF : ota_0 (1,984 KB — 64 KB aligned, symmetric A slot)
-#   0x200000 - 0x3EFFFF : ota_1 (1,984 KB — 64 KB aligned, symmetric B slot)
-#   0x3F0000 - 0x3F7FFF : bond_store (32 KB, 8 sectors — persistent 32-peer BLE bond table)
-#   0x3F8000 - 0x3FFFFF : app_cfg (32 KB, 8 sectors — reserved for downstream application config)
+#   0x009000 - 0x00DFFF : nvs (20 KB, 5 sectors — standard NVS / app configuration store)
+#   0x00E000 - 0x00FFFF : otadata (8 KB, 2 sectors — atomic A/B boot slot selection & rollback)
+#   0x010000 - 0x1CFFFF : app0 / ota_0 (1,792 KB — 64 KB MMU aligned, symmetric A slot)
+#   0x1D0000 - 0x38FFFF : app1 / ota_1 (1,792 KB — 64 KB MMU aligned, symmetric B slot)
+#   0x390000 - 0x3FFFFF : spiffs (448 KB — standard ESPHome/ESP-IDF compatibility slot)
 #
 # Name,      Type, SubType, Offset,   Size,     Flags
-otadata,     data, ota,     0x009000, 0x002000,
-ota_0,       app,  ota_0,   0x010000, 0x1F0000,
-ota_1,       app,  ota_1,   0x200000, 0x1F0000,
-bond_store,  data, undefined, 0x3F0000, 0x008000,
-app_cfg,     data, undefined, 0x3F8000, 0x008000,
+nvs,         data, nvs,     0x009000, 0x005000,
+otadata,     data, ota,     0x00E000, 0x002000,
+app0,        app,  ota_0,   0x010000, 0x1C0000,
+app1,        app,  ota_1,   0x1D0000, 0x1C0000,
+spiffs,      data, spiffs,  0x390000, 0x070000,

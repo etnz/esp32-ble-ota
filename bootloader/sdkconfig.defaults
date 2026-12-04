@@ -1,0 +1,14 @@
+# ESP-IDF 2nd-stage bootloader configuration for esp32-ble-ota with REAL OTA rollback enabled.
+#
+# Build with `./bootloader/build_bootloader.sh <chip>` (e.g. esp32c3, esp32c6, esp32s3)
+# and pass `--bootloader bootloader/bootloader-<chip>.bin` to `espflash flash`.
+#
+# Note: Devices already running ESPHome (ESP-IDF framework) normally already have a
+# rollback-enabled bootloader flashed, so USB reflashing the bootloader is only needed
+# when provisioning bare boards over USB with `espflash`.
+
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+CONFIG_BOOTLOADER_WDT_ENABLE=y
+CONFIG_BOOTLOADER_WDT_TIME_MS=9000
+CONFIG_PARTITION_TABLE_OFFSET=0x8000
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y

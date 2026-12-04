@@ -1,20 +1,19 @@
-//! ESP32 SPI Flash OTA backend and shared Flash resource coordination.
+//! ESP32 SPI Flash OTA backend, dynamic partition discovery, atomic `otadata` rollback control,
+//! and shared Flash resource coordination.
 //!
 //! Available whenever any concrete ESP32 chip feature (`esp32c3`, `esp32c6`, `esp32s3`,
 //! `esp32c2`, `esp32h2`) is enabled.
 //!
 //! ## Shared SPI Flash Coordination
 //!
-//! Downstream firmwares often persist board/application configuration inside the reserved
-//! `app_cfg` partition (`0x3F8000`, 32 KB). Wrap [`FlashStorage`] in [`SharedFlash`] so OTA
-//! transfers, [`crate::BondStore`], and downstream `app_cfg` code share the single internal SPI
-//! Flash peripheral safely without conflicting borrows or XIP cache corruption.
+//! Downstream firmwares persist application configuration inside the standard `nvs` partition
+//! discovered dynamically via [`find_nvs_region`]. Wrap [`FlashStorage`] in [`SharedFlash`] so
+//! OTA transfers and downstream `nvs` storage share the single internal SPI Flash peripheral
+//! safely without conflicting borrows or XIP cache corruption.
 
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
 use embedded_storage::nor_flash::{NorFlash, ReadNorFlash};
-use esp_bootloader_esp_idf::ota::OtaImageState;
-use esp_bootloader_esp_idf::ota_updater::OtaUpdater;
 use esp_bootloader_esp_idf::partitions::{
     self, AppPartitionSubType, PARTITION_TABLE_MAX_LEN, PartitionType,
 };
@@ -23,13 +22,17 @@ use sha2::{Digest, Sha256};
 
 use crate::identity::{ImageHashError, parse_esp_image_total_len};
 use crate::ota_engine::OtaFlashBackend;
+use crate::otadata::{
+    OTADATA_ENTRY_LEN, OTADATA_SECTOR0_OFFSET, OTADATA_SECTOR1_OFFSET, OtaSelectEntryRaw,
+    OtaStateValue, active_otadata_sector, compute_next_otadata_write,
+};
 use crate::partitions::{
-    FLASH_SECTOR_SIZE, FLASH_SECTOR_SIZE_U32, OtaSlot, PartitionRegion, REGION_OTA_0, REGION_OTA_1,
-    align_up_sector, align_up_word,
+    FLASH_SECTOR_SIZE, FLASH_SECTOR_SIZE_U32, OTADATA_SIZE, OtaSlot, PartitionRegion,
+    align_up_word, current_target_chip_id,
 };
 
-/// Async mutex sharing the single internal SPI Flash peripheral across OTA, `bond_store`, and
-/// downstream `app_cfg` storage.
+/// Async mutex sharing the single internal SPI Flash peripheral across OTA and downstream `nvs`
+/// configuration storage.
 pub type SharedFlash<'d> = Mutex<CriticalSectionRawMutex, FlashStorage<'d>>;
 
 /// Wrap an [`esp_storage::FlashStorage`] inside a [`SharedFlash`] mutex.
@@ -37,12 +40,12 @@ pub const fn new_shared_flash<'d>(flash: FlashStorage<'d>) -> SharedFlash<'d> {
     Mutex::new(flash)
 }
 
-/// Errors produced by [`EspOtaFlashBackend`] and ESP32 OTA helpers.
+/// Errors produced by [`EspOtaFlashBackend`] and ESP32 OTA / partition helpers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EspFlashError {
     /// Low-level SPI Flash ROM error.
     Storage(FlashStorageError),
-    /// Partition table or `otadata` parsing/update error.
+    /// Partition table is missing, corrupt, or lacks required `ota_0`, `ota_1`, `otadata`, or `nvs`.
     PartitionTable,
     /// Attempted Flash access outside the target OTA partition bounds.
     OutOfBounds,
@@ -54,64 +57,156 @@ impl From<FlashStorageError> for EspFlashError {
     }
 }
 
-/// Concrete ESP32 [`OtaFlashBackend`] backed by [`SharedFlash`] and `esp-bootloader-esp-idf`.
+/// Find a partition entry by raw ESP-IDF `(type, subtype)` without calling `entry.partition_type()`
+/// on unrelated rows (so pre-existing third-party tables with custom subtypes such as `0x99`
+/// `eeprom` never trigger a panic inside `esp-bootloader-esp-idf`).
+fn find_raw_partition(
+    pt: &partitions::PartitionTable<'_>,
+    raw_type: u8,
+    raw_subtype: u8,
+) -> Option<PartitionRegion> {
+    pt.iter()
+        .find(|e| e.raw_type() == raw_type && e.raw_subtype() == raw_subtype)
+        .map(|e| PartitionRegion::new(e.offset(), e.len()))
+}
+
+const RAW_TYPE_APP: u8 = 0x00;
+const RAW_TYPE_DATA: u8 = 0x01;
+const RAW_SUBTYPE_APP_OTA0: u8 = 0x10;
+const RAW_SUBTYPE_APP_OTA1: u8 = 0x11;
+const RAW_SUBTYPE_DATA_OTA: u8 = 0x00;
+const RAW_SUBTYPE_DATA_NVS: u8 = 0x02;
+
+/// Dynamically discover the `nvs` (`data, nvs`) partition region from the on-Flash ESP-IDF
+/// partition table.
 ///
-/// - Enforces strict bounds checking against the `ota_0` and `ota_1` partition table entries so
-///   `bond_store` and `app_cfg` can never be touched by an OTA transfer.
-/// - Yields to the Embassy executor after every 4 KB sector erase so BLE connection supervision
-///   timers remain healthy during Flash erasures.
+/// Works uniformly across ESPHome (20 KB at `0x9000`), ESP-IDF `partitions_two_ota.csv`
+/// (16 KB at `0x9000`), and any custom partition table.
+pub async fn find_nvs_region(flash: &SharedFlash<'_>) -> Result<PartitionRegion, EspFlashError> {
+    let mut guard = flash.lock().await;
+    let mut pt_buf = [0u8; PARTITION_TABLE_MAX_LEN];
+    let pt = partitions::read_partition_table(&mut guard, &mut pt_buf)
+        .map_err(|_| EspFlashError::PartitionTable)?;
+    find_raw_partition(&pt, RAW_TYPE_DATA, RAW_SUBTYPE_DATA_NVS).ok_or(EspFlashError::PartitionTable)
+}
+
+/// Discover the `otadata` (`data, ota`) partition region (must be 8 KB).
+fn find_otadata_region_sync(
+    guard: &mut FlashStorage<'_>,
+) -> Result<PartitionRegion, EspFlashError> {
+    let mut pt_buf = [0u8; PARTITION_TABLE_MAX_LEN];
+    let pt = partitions::read_partition_table(guard, &mut pt_buf)
+        .map_err(|_| EspFlashError::PartitionTable)?;
+    let otadata = find_raw_partition(&pt, RAW_TYPE_DATA, RAW_SUBTYPE_DATA_OTA)
+        .ok_or(EspFlashError::PartitionTable)?;
+    if otadata.size != OTADATA_SIZE {
+        return Err(EspFlashError::PartitionTable);
+    }
+    Ok(otadata)
+}
+
+/// Read both 32-byte `otadata` records from `otadata_region`.
+fn read_otadata_entries(
+    guard: &mut FlashStorage<'_>,
+    otadata_region: PartitionRegion,
+) -> Result<(Option<OtaSelectEntryRaw>, Option<OtaSelectEntryRaw>), EspFlashError> {
+    let mut raw0 = [0u8; OTADATA_ENTRY_LEN];
+    let mut raw1 = [0u8; OTADATA_ENTRY_LEN];
+    ReadNorFlash::read(guard, otadata_region.offset + OTADATA_SECTOR0_OFFSET, &mut raw0)?;
+    ReadNorFlash::read(guard, otadata_region.offset + OTADATA_SECTOR1_OFFSET, &mut raw1)?;
+    Ok((
+        OtaSelectEntryRaw::decode(&raw0),
+        OtaSelectEntryRaw::decode(&raw1),
+    ))
+}
+
+/// Concrete ESP32 [`OtaFlashBackend`] backed by [`SharedFlash`] and dynamic partition table lookup.
+///
+/// - Requires valid `ota_0`, `ota_1`, and `otadata` partitions in the on-Flash partition table
+///   (never falls back silently to hardcoded addresses).
+/// - Enforces strict bounds checking against the discovered partition entries so `nvs`,
+///   `otadata`, and any other partitions can never be touched by an OTA transfer.
+/// - Yields to the Embassy executor after every 4 KB sector erase/write so BLE connection
+///   supervision timers remain healthy.
 pub struct EspOtaFlashBackend<'a, 'd> {
     flash: &'a SharedFlash<'d>,
     active_slot: OtaSlot,
+    target_slot: OtaSlot,
+    booted_region: PartitionRegion,
     slot0: PartitionRegion,
     slot1: PartitionRegion,
+    otadata: PartitionRegion,
 }
 
 impl<'a, 'd> EspOtaFlashBackend<'a, 'd> {
     /// Inspect the on-Flash ESP-IDF partition table and `otadata` partition to initialize the
     /// OTA backend.
     ///
-    /// Falls back to canonical `partitions.csv` offsets if the active slot cannot be read from
-    /// an uninitialized `otadata` sector (defaulting to [`OtaSlot::Slot0`]).
+    /// Returns [`EspFlashError::PartitionTable`] if `ota_0`, `ota_1`, or `otadata` is missing.
     pub async fn new(flash: &'a SharedFlash<'d>) -> Result<Self, EspFlashError> {
-        let mut guard = flash.lock().await;
-        let mut pt_buf = [0u8; PARTITION_TABLE_MAX_LEN];
-        let pt = partitions::read_partition_table(&mut guard, &mut pt_buf)
-            .map_err(|_| EspFlashError::PartitionTable)?;
+        let (active_slot, target_slot, booted_region, slot0, slot1, otadata) = {
+            let mut guard = flash.lock().await;
+            let mut pt_buf = [0u8; PARTITION_TABLE_MAX_LEN];
+            let pt = partitions::read_partition_table(&mut guard, &mut pt_buf)
+                .map_err(|_| EspFlashError::PartitionTable)?;
 
-        let mut slot0 = REGION_OTA_0;
-        let mut slot1 = REGION_OTA_1;
+            let slot0 = find_raw_partition(&pt, RAW_TYPE_APP, RAW_SUBTYPE_APP_OTA0)
+                .ok_or(EspFlashError::PartitionTable)?;
+            let slot1 = find_raw_partition(&pt, RAW_TYPE_APP, RAW_SUBTYPE_APP_OTA1)
+                .ok_or(EspFlashError::PartitionTable)?;
+            let otadata = find_raw_partition(&pt, RAW_TYPE_DATA, RAW_SUBTYPE_DATA_OTA)
+                .ok_or(EspFlashError::PartitionTable)?;
 
-        if let Ok(Some(p0)) = pt.find_partition(PartitionType::App(AppPartitionSubType::Ota0)) {
-            slot0 = PartitionRegion::new(p0.offset(), p0.len());
-        }
-        if let Ok(Some(p1)) = pt.find_partition(PartitionType::App(AppPartitionSubType::Ota1)) {
-            slot1 = PartitionRegion::new(p1.offset(), p1.len());
-        }
-
-        let active_slot = match pt.booted_partition() {
-            Ok(Some(booted)) => match booted.partition_type() {
-                PartitionType::App(AppPartitionSubType::Ota1) => OtaSlot::Slot1,
-                _ => OtaSlot::Slot0,
-            },
-            _ => {
-                // Fall back to otadata selection if booted partition cannot be determined.
-                let mut pt_buf2 = [0u8; PARTITION_TABLE_MAX_LEN];
-                match OtaUpdater::new(&mut guard, &mut pt_buf2) {
-                    Ok(mut updater) => match updater.selected_partition() {
-                        Ok(AppPartitionSubType::Ota1) => OtaSlot::Slot1,
-                        _ => OtaSlot::Slot0,
-                    },
-                    Err(_) => OtaSlot::Slot0,
-                }
+            if otadata.size != OTADATA_SIZE {
+                return Err(EspFlashError::PartitionTable);
             }
+
+            // Determine the actually running partition via MMU mapping first, then fall back to
+            // otadata only if MMU lookup fails.
+            let booted = pt.booted_partition().ok().flatten();
+            drop(pt);
+
+            let (active_slot, target_slot, booted_region) = match booted {
+                Some(entry) => match entry.partition_type() {
+                    PartitionType::App(AppPartitionSubType::Ota0) => {
+                        (OtaSlot::Slot0, OtaSlot::Slot1, slot0)
+                    }
+                    PartitionType::App(AppPartitionSubType::Ota1) => {
+                        (OtaSlot::Slot1, OtaSlot::Slot0, slot1)
+                    }
+                    // If running from a `factory` partition (e.g., standard ESP-IDF table), write
+                    // the first OTA update into `ota_0`.
+                    PartitionType::App(AppPartitionSubType::Factory) => (
+                        OtaSlot::Slot0,
+                        OtaSlot::Slot0,
+                        PartitionRegion::new(entry.offset(), entry.len()),
+                    ),
+                    _ => return Err(EspFlashError::PartitionTable),
+                },
+                None => {
+                    let (e0, e1) = read_otadata_entries(&mut guard, otadata)?;
+                    let active = active_otadata_sector(e0, e1)
+                        .map(|(_, e)| e.selected_slot())
+                        .unwrap_or(OtaSlot::Slot0);
+                    let region = match active {
+                        OtaSlot::Slot0 => slot0,
+                        OtaSlot::Slot1 => slot1,
+                    };
+                    (active, active.inactive(), region)
+                }
+            };
+
+            (active_slot, target_slot, booted_region, slot0, slot1, otadata)
         };
 
         Ok(Self {
             flash,
             active_slot,
+            target_slot,
+            booted_region,
             slot0,
             slot1,
+            otadata,
         })
     }
 
@@ -123,18 +218,23 @@ impl<'a, 'd> EspOtaFlashBackend<'a, 'd> {
         }
     }
 
+    /// Returns the discovered `otadata` Flash region.
+    pub const fn otadata_region(&self) -> PartitionRegion {
+        self.otadata
+    }
+
     /// Compute the exact `(image_len, sha256)` of the `firmware.bin` currently executing in the
-    /// active OTA partition (`ota_0` or `ota_1`), yielding between 4 KB Flash reads.
+    /// booted partition (`ota_0`, `ota_1`, or `factory`), yielding between 4 KB Flash reads.
     ///
     /// Matches `sha256sum firmware.bin` byte-for-byte for both USB-flashed and OTA-flashed images.
     pub async fn compute_active_firmware_sha256(&self) -> Result<(u32, [u8; 32]), EspFlashError> {
-        let region = self.slot_region(self.active_slot);
+        let region = self.booted_region;
         let total_len = {
             let mut guard = self.flash.lock().await;
             parse_esp_image_total_len(&mut *guard, region.offset, region.size).map_err(|e| {
                 match e {
                     ImageHashError::Flash(fe) => EspFlashError::Storage(fe),
-                    ImageHashError::InvalidImageHeader => EspFlashError::PartitionTable,
+                    _ => EspFlashError::PartitionTable,
                 }
             })?
         };
@@ -174,30 +274,33 @@ impl<'a, 'd> OtaFlashBackend for EspOtaFlashBackend<'a, 'd> {
         Ok(self.active_slot)
     }
 
+    fn target_slot(&mut self) -> Result<OtaSlot, Self::Error> {
+        Ok(self.target_slot)
+    }
+
     fn slot_capacity(&self, slot: OtaSlot) -> u32 {
         self.slot_region(slot).size
     }
 
-    async fn erase_slot(&mut self, slot: OtaSlot, size: u32) -> Result<(), Self::Error> {
+    fn expected_chip_id(&self) -> Option<u16> {
+        current_target_chip_id()
+    }
+
+    async fn erase_sector(&mut self, slot: OtaSlot, offset: u32) -> Result<(), Self::Error> {
         let region = self.slot_region(slot);
-        let erase_len = align_up_sector(size);
-        if !region.contains_range(0, erase_len) {
+        if offset % FLASH_SECTOR_SIZE_U32 != 0
+            || !region.contains_range(offset, FLASH_SECTOR_SIZE_U32)
+        {
             return Err(EspFlashError::OutOfBounds);
         }
 
-        let mut rel: u32 = 0;
-        while rel < erase_len {
-            let start = region.offset + rel;
-            let end = start + FLASH_SECTOR_SIZE_U32;
-            {
-                let mut guard = self.flash.lock().await;
-                NorFlash::erase(&mut *guard, start, end)?;
-            }
-            rel += FLASH_SECTOR_SIZE_U32;
-            // Yield between 4 KB sector erasures (~30-50 ms each) so the BLE stack services
-            // link-layer connection events without supervision timeout.
-            embassy_futures::yield_now().await;
+        let start = region.offset + offset;
+        let end = start + FLASH_SECTOR_SIZE_U32;
+        {
+            let mut guard = self.flash.lock().await;
+            NorFlash::erase(&mut *guard, start, end)?;
         }
+        embassy_futures::yield_now().await;
         Ok(())
     }
 
@@ -238,42 +341,99 @@ impl<'a, 'd> OtaFlashBackend for EspOtaFlashBackend<'a, 'd> {
 
     async fn activate_slot(&mut self, slot: OtaSlot) -> Result<(), Self::Error> {
         let mut guard = self.flash.lock().await;
-        let mut pt_buf = [0u8; PARTITION_TABLE_MAX_LEN];
-        let mut updater =
-            OtaUpdater::new(&mut guard, &mut pt_buf).map_err(|_| EspFlashError::PartitionTable)?;
+        let (e0, e1) = read_otadata_entries(&mut guard, self.otadata)?;
+        let (rel_sector, next_entry) = compute_next_otadata_write(e0, e1, slot);
 
-        let target_subtype = match slot {
-            OtaSlot::Slot0 => AppPartitionSubType::Ota0,
-            OtaSlot::Slot1 => AppPartitionSubType::Ota1,
-        };
+        let sector_addr = self.otadata.offset + rel_sector;
+        let encoded = next_entry.encode();
 
-        let mut ota = updater
-            .ota_data()
-            .map_err(|_| EspFlashError::PartitionTable)?;
-        ota.set_current_app_partition(target_subtype)
-            .map_err(|_| EspFlashError::PartitionTable)?;
-        ota.set_current_ota_state(OtaImageState::New)
-            .map_err(|_| EspFlashError::PartitionTable)?;
+        // Single atomic erase + write into the inactive otadata sector: both the incremented
+        // `ota_seq` and `OtaStateValue::New` land together with zero intermediate stale window.
+        NorFlash::erase(&mut *guard, sector_addr, sector_addr + FLASH_SECTOR_SIZE_U32)?;
+        NorFlash::write(&mut *guard, sector_addr, &encoded)?;
         Ok(())
     }
 }
 
-/// Confirm the currently running OTA slot as [`OtaImageState::Valid`] if the bootloader marked it
-/// `PendingVerify`.
+/// Query the [`OtaStateValue`] of the currently active `otadata` entry.
 ///
-/// Downstream firmwares (and `ble-ota-bootstrap`) should call this once core initialization
-/// succeeds so rollback-enabled bootloaders do not revert the image on the next reset.
-pub async fn mark_running_firmware_valid(flash: &SharedFlash<'_>) -> Result<(), EspFlashError> {
+/// Returns `Ok(OtaStateValue::Undefined)` if `otadata` has not yet been programmed (e.g., initial
+/// USB flash before the first OTA update).
+pub async fn running_ota_state(flash: &SharedFlash<'_>) -> Result<OtaStateValue, EspFlashError> {
     let mut guard = flash.lock().await;
-    let mut pt_buf = [0u8; PARTITION_TABLE_MAX_LEN];
-    let mut updater =
-        OtaUpdater::new(&mut guard, &mut pt_buf).map_err(|_| EspFlashError::PartitionTable)?;
-    if let Ok(OtaImageState::PendingVerify) = updater.current_ota_state() {
-        updater
-            .set_current_ota_state(OtaImageState::Valid)
-            .map_err(|_| EspFlashError::PartitionTable)?;
+    let otadata = find_otadata_region_sync(&mut guard)?;
+    let (e0, e1) = read_otadata_entries(&mut guard, otadata)?;
+    Ok(active_otadata_sector(e0, e1)
+        .map(|(_, entry)| entry.ota_state)
+        .unwrap_or(OtaStateValue::Undefined))
+}
+
+/// Returns `true` if the bootloader marked the currently running slot as
+/// [`OtaStateValue::PendingVerify`] (i.e., first boot after an OTA update under a
+/// rollback-enabled bootloader).
+pub async fn is_pending_verify(flash: &SharedFlash<'_>) -> Result<bool, EspFlashError> {
+    Ok(running_ota_state(flash).await? == OtaStateValue::PendingVerify)
+}
+
+/// Confirm the currently running OTA slot as [`OtaStateValue::Valid`] if the bootloader marked it
+/// [`OtaStateValue::PendingVerify`].
+///
+/// **Important:** Call this ONLY AFTER critical subsystems (Flash, NVS/config, BLE stack, and
+/// initial BLE advertising) have initialized cleanly — never at the very first line of `main()`.
+///
+/// Returns `Ok(true)` if the slot transitioned `PendingVerify -> Valid`, or `Ok(false)` if no
+/// confirmation was required (e.g. already `Valid`, or initial USB flash).
+pub async fn mark_running_firmware_valid(flash: &SharedFlash<'_>) -> Result<bool, EspFlashError> {
+    let mut guard = flash.lock().await;
+    let otadata = find_otadata_region_sync(&mut guard)?;
+    let (e0, e1) = read_otadata_entries(&mut guard, otadata)?;
+    let Some((sector_idx, mut entry)) = active_otadata_sector(e0, e1) else {
+        return Ok(false);
+    };
+    if entry.ota_state != OtaStateValue::PendingVerify {
+        return Ok(false);
     }
-    Ok(())
+
+    entry.ota_state = OtaStateValue::Valid;
+    let rel_offset = if sector_idx == 0 {
+        OTADATA_SECTOR0_OFFSET
+    } else {
+        OTADATA_SECTOR1_OFFSET
+    };
+    let sector_addr = otadata.offset + rel_offset;
+    let encoded = entry.encode();
+    NorFlash::erase(&mut *guard, sector_addr, sector_addr + FLASH_SECTOR_SIZE_U32)?;
+    NorFlash::write(&mut *guard, sector_addr, &encoded)?;
+    Ok(true)
+}
+
+/// Mark the currently running OTA slot as [`OtaStateValue::Invalid`] and perform an immediate
+/// software reset so the rollback-enabled bootloader reverts to the previously working slot.
+///
+/// Returns `Err(EspFlashError::PartitionTable)` if no active `otadata` entry exists to invalidate.
+pub async fn mark_running_firmware_invalid_and_reboot(
+    flash: &SharedFlash<'_>,
+) -> Result<core::convert::Infallible, EspFlashError> {
+    {
+        let mut guard = flash.lock().await;
+        let otadata = find_otadata_region_sync(&mut guard)?;
+        let (e0, e1) = read_otadata_entries(&mut guard, otadata)?;
+        let Some((sector_idx, mut entry)) = active_otadata_sector(e0, e1) else {
+            return Err(EspFlashError::PartitionTable);
+        };
+
+        entry.ota_state = OtaStateValue::Invalid;
+        let rel_offset = if sector_idx == 0 {
+            OTADATA_SECTOR0_OFFSET
+        } else {
+            OTADATA_SECTOR1_OFFSET
+        };
+        let sector_addr = otadata.offset + rel_offset;
+        let encoded = entry.encode();
+        NorFlash::erase(&mut *guard, sector_addr, sector_addr + FLASH_SECTOR_SIZE_U32)?;
+        NorFlash::write(&mut *guard, sector_addr, &encoded)?;
+    }
+    software_reset()
 }
 
 /// Perform a clean SoC software reset after `COMMIT_OK` has been transmitted.
@@ -313,7 +473,10 @@ impl embedded_io::ErrorType for SliceWriter<'_> {
 
 impl embedded_io::Write for SliceWriter<'_> {
     fn write(&mut self, data: &[u8]) -> Result<usize, Self::Error> {
-        let end = self.pos.checked_add(data.len()).ok_or(embedded_io::ErrorKind::OutOfMemory)?;
+        let end = self
+            .pos
+            .checked_add(data.len())
+            .ok_or(embedded_io::ErrorKind::OutOfMemory)?;
         if end > self.buf.len() {
             return Err(embedded_io::ErrorKind::OutOfMemory);
         }
@@ -370,7 +533,7 @@ impl bt_hci::transport::Transport for EspBleTransport<'_> {
         &self,
         tx: &P,
     ) -> Result<(), Self::Error> {
-        let mut buf = [0u8; 260];
+        let mut buf = [0u8; 520];
         let mut writer = SliceWriter {
             buf: &mut buf,
             pos: 0,

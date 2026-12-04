@@ -1,96 +1,56 @@
-# Flash Partition Table & Memory Map (`4 MB` Baseline)
+# Flash Partition Table & Memory Map (Standard ESPHome 4 MB Layout)
 
-The canonical partition table lives at [`partitions.csv`](../partitions.csv) and is mirrored in Rust constants inside [`src/partitions.rs`](../src/partitions.rs).
+The reference partition table lives at [`partitions.csv`](../partitions.csv) and is mirrored in Rust constants inside [`src/partitions.rs`](../src/partitions.rs).
 
-Because the partition table is flashed **once over USB** alongside `ble-ota-bootstrap` and cannot be modified over OTA, this layout is engineered for long-term compatibility across the entire BLE-capable ESP32 family (**ESP32-C3**, **ESP32-C6**, **ESP32-S3**, **ESP32-C2**, and **ESP32-H2**) within a `4 MB` (`0x0040_0000`) SPI Flash footprint.
+On ESP32 hardware, [`EspOtaFlashBackend::new`](../src/esp_flash.rs) and [`find_nvs_region`](../src/esp_flash.rs) **always discover `ota_0`, `ota_1`, `otadata`, and `nvs` dynamically from the on-Flash ESP-IDF partition table** — there is no hardcoded offset assumption on hardware. This makes `esp32-ble-ota` firmwares drop-in compatible with existing **ESPHome**, **Arduino-ESP32**, and **ESP-IDF** OTA devices without repartitioning over USB.
 
 ---
 
-## 1. Complete 4 MB Flash Memory Map
+## 1. Standard 4 MB Flash Memory Map (`partitions.csv`)
 
 | Region / Partition | Type | SubType | Start Offset | End Offset (incl.) | Size (Hex) | Size (Decimal) | 4 KB Sectors | Purpose |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| **2nd-Stage Bootloader** | *(fixed)* | — | `0x000000` | `0x007FFF` | `0x008000` | `32 KB` | 8 | ESP-IDF 2nd-stage bootloader (covers both `0x0000` and `0x1000` SoC ROM boot offsets) |
+| **2nd-Stage Bootloader** | *(fixed)* | — | `0x000000` | `0x007FFF` | `0x008000` | `32 KB` | 8 | ESP-IDF 2nd-stage bootloader (`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`) |
 | **Partition Table** | *(fixed)* | — | `0x008000` | `0x008FFF` | `0x001000` | `4 KB` | 1 | Binary ESP-IDF partition table (`partitions.csv`) |
-| **`otadata`** | `data` | `ota` | `0x009000` | `0x00AFFF` | `0x002000` | `8 KB` | 2 | Atomic dual-sector A/B boot slot selector & rollback state |
-| *(Alignment Gap)* | *(unused)* | — | `0x00B000` | `0x00FFFF` | `0x005000` | `20 KB` | 5 | Ensures `ota_0` starts on a `64 KB` (`0x10000`) MMU page boundary |
-| **`ota_0`** | `app` | `ota_0` | `0x010000` | `0x1FFFFF` | `0x1F0000` | `1,984 KB` (`2,031,616 B`) | 496 | Symmetric OTA Application Slot 0 (`64 KB` MMU aligned) |
-| **`ota_1`** | `app` | `ota_1` | `0x200000` | `0x3EFFFF` | `0x1F0000` | `1,984 KB` (`2,031,616 B`) | 496 | Symmetric OTA Application Slot 1 (`64 KB` MMU aligned) |
-| **`bond_store`** | `data` | `undefined` (`0x06`) | `0x3F0000` | `0x3F7FFF` | `0x008000` | `32 KB` | 8 | Isolated persistent BLE bond storage (up to 32 peers) |
-| **`app_cfg`** | `data` | `undefined` (`0x06`) | `0x3F8000` | `0x3FFFFF` | `0x008000` | `32 KB` | 8 | Reserved for downstream firmware/board configuration (untouched by `esp32-ble-ota`) |
+| **`nvs`** | `data` | `nvs` | `0x009000` | `0x00DFFF` | `0x005000` | `20 KB` | 5 | Standard single NVS / application config store (untouched by OTA) |
+| **`otadata`** | `data` | `ota` | `0x00E000` | `0x00FFFF` | `0x002000` | `8 KB` | 2 | Atomic dual-sector A/B boot slot selector & rollback state |
+| **`app0` (`ota_0`)** | `app` | `ota_0` | `0x010000` | `0x1CFFFF` | `0x1C0000` | `1,792 KB` (`1,835,008 B`) | 448 | Symmetric OTA Application Slot 0 (`64 KB` MMU aligned) |
+| **`app1` (`ota_1`)** | `app` | `ota_1` | `0x1D0000` | `0x38FFFF` | `0x1C0000` | `1,792 KB` (`1,835,008 B`) | 448 | Symmetric OTA Application Slot 1 (`64 KB` MMU aligned) |
+| **`spiffs`** | `data` | `spiffs` | `0x390000` | `0x3FFFFF` | `0x070000` | `448 KB` | 112 | Standard ESPHome / ESP-IDF compatibility slot |
 
-**Total Flash Used:** `0x400000` = `4,194,304 bytes` = `4.00 MiB` (`1,024` physical 4 KB erase sectors).
+**Total Flash Used:** `0x400000` = `4,194,304 bytes` = `4.00 MiB` (`1,024` physical 4 KB erase sectors, **zero** wasted alignment gaps).
 
 ```mermaid
 flowchart LR
     B["Bootloader\n0x000000 (32 KB)"] --> PT["Part. Table\n0x008000 (4 KB)"]
-    PT --> OD["otadata\n0x009000 (8 KB)"]
-    OD --> GAP["MMU Gap\n0x00B000 (20 KB)"]
-    GAP --> O0["ota_0 (Slot 0)\n0x010000 (1,984 KB)"]
-    O0 --> O1["ota_1 (Slot 1)\n0x200000 (1,984 KB)"]
-    O1 --> BS["bond_store\n0x3F0000 (32 KB)"]
-    BS --> AC["app_cfg\n0x3F8000 (32 KB)"]
+    PT --> NVS["nvs\n0x009000 (20 KB)"]
+    NVS --> OD["otadata\n0x00E000 (8 KB)"]
+    OD --> O0["app0 / ota_0\n0x010000 (1,792 KB)"]
+    O0 --> O1["app1 / ota_1\n0x1D0000 (1,792 KB)"]
+    O1 --> SP["spiffs\n0x390000 (448 KB)"]
 ```
 
 ---
 
-## 2. Cross-ESP32 Compatibility Rationale
+## 2. Drop-In ESPHome / ESP-IDF Compatibility
 
-1. **Bootloader Offset Portability (`0x000000..0x007FFF`):**
-   - ESP32-C3, ESP32-C6, ESP32-C2, ESP32-H2, and ESP32-S3 load the 2nd-stage bootloader at `0x0000` (while legacy ESP32/ESP32-S2 use `0x1000`). Keeping the partition table at the ESP-IDF standard `0x008000` leaves `32 KB` (or `28 KB` from `0x1000`) for any ESP-IDF 2nd-stage bootloader configuration across the entire ESP32 family.
-2. **64 KB MMU Page Alignment (`0x010000` & `0x200000`):**
-   - All ESP32 family MMUs map execute-in-place (XIP) application segments on `64 KB` (`0x10000`) boundaries (ESP32-C6/H2 support `32 KB`/`64 KB` pages; ESP32-C3/S3 require `64 KB` alignment).
-   - Both `ota_0` (`0x010000`) and `ota_1` (`0x200000`) start on exact `64 KB` boundaries and have identical `0x1F0000` (`31 × 64 KB = 1,984 KB`) capacities, so any compiled application binary targeting `ota_0` is guaranteed to fit identically in `ota_1`.
-3. **Atomic A/B Recovery (`otadata` at `0x009000`, `8 KB`):**
-   - `otadata` occupies two `4 KB` physical erase sectors (`0x009000` and `0x00A000`). `esp-bootloader-esp-idf` alternates writes between the two sectors with monotonic sequence numbers and CRC-32 checksums.
-   - `esp32-ble-ota` writes `otadata` **only after** reading back the entire image from Flash and confirming its SHA-256 digest. Power loss at any point during erase, transfer, or verification leaves `otadata` untouched so the device reboots safely into the previous known-good firmware.
-4. **4 KB Physical Erase Sector Boundaries & XIP Cache Safety:**
-   - Every partition offset and size is an exact multiple of `4096 bytes`.
-   - All SPI Flash erasures and writes go through `esp-storage` (which executes ROM flash routines with XIP cache safely disabled inside a critical section) and are serialized via [`esp_flash::SharedFlash`](../src/esp_flash.rs).
+1. **Zero Wasted Gap (`nvs` + `otadata` = 28 KB):** `0x009000..0x00FFFF` matches the exact standard ESPHome / Arduino-ESP32 layout (`nvs` 20 KB + `otadata` 8 KB), landing `app0` (`ota_0`) cleanly on the required `64 KB` (`0x010000`) MMU boundary.
+2. **Dynamic Discovery:** At boot, `EspOtaFlashBackend::new` reads the on-Flash partition table for `ota_0`, `ota_1`, and `otadata`, and `find_nvs_region` locates `data, nvs`. If flashed via ESPHome OTA onto an existing device with slightly different slot sizes (e.g., `0x1E0000` slots or 16 KB `nvs` at `0x9000` + `otadata` at `0xD000`), everything adapts automatically.
+3. **Single `nvs` Store:** There are no custom `bond_store` or `app_cfg` partitions. Downstream firmwares (like `plante`) store their atomic dual-sector configuration inside the first two 4 KB sectors (`8 KB` minimum) of the discovered `nvs` partition with a firmware-specific 4-byte magic tag + CRC-32.
+4. **Atomic Single-Write `otadata` Rollback:** [`src/otadata.rs`](../src/otadata.rs) writes both the incremented `ota_seq` and `OtaStateValue::New` together in a single 4 KB erase + 32-byte write into the inactive `otadata` sector, strictly after full SHA-256 readback and ESP-IDF binary validation (`0xE9` magic, `chip_id`, segments, XOR checksum, appended SHA-256 trailer).
+5. **Real Bootloader Rollback:**
+   - On existing ESPHome (ESP-IDF framework) devices, the already-flashed 2nd-stage bootloader supports rollback out of the box.
+   - On bare boards flashed over USB, build and pass `./bootloader/build_bootloader.sh <chip>` (`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`).
+   - Both `ble-ota-bootstrap` and downstream firmwares arm a hardware WDT (`TIMG0` MWDT) at boot and call `mark_running_firmware_valid()` **only after** BLE initialization and advertising succeed.
 
 ---
 
 ## 3. OTA Image Sizing Rules
 
-- **Maximum Raw Firmware Image Size:** **`2,031,616 bytes`** (`0x1F0000` / `1,984 KB`).
-- **Format:** Raw ESP-IDF application binary (`*.bin`), as generated by `espflash save-image`:
+- **Maximum Raw Firmware Image Size:** Dynamically reported in the **Device Info** characteristic (`max_slot_size`, `1,835,008 bytes` = `0x1C0000` on the standard 4 MB table).
+- **Format:** Raw ESP-IDF application binary (`*.bin`), generated by `espflash save-image`:
   ```bash
   espflash save-image --chip esp32c3 \
     target/riscv32imc-unknown-none-elf/release/my-firmware \
     my-firmware.bin
   ```
-- **Runtime Discovery:** Central clients should always read the **Device Info** characteristic (`f52f60c7-a628-4828-a698-6fe63e985b1d`) to verify `max_slot_size` (`u32` LE) and `active_slot` (`0` or `1`) before sending `START`.
-
----
-
-## 4. `bond_store` Partition Format (`0x3F0000`, `32 KB`)
-
-`bond_store` is isolated from both `ota_0`/`ota_1` and `app_cfg` so peer keys survive reboots and all future OTA updates.
-
-To guarantee power-loss atomicity when appending or removing bonds among up to **32 simultaneous peers**, `bond_store` uses a **dual-bank ping-pong layout**:
-
-- **Bank A:** `0x3F0000..0x3F3FFF` (`16 KB`, active record in first 4 KB sector `0x3F0000`)
-- **Bank B:** `0x3F4000..0x3F7FFF` (`16 KB`, active record in first 4 KB sector `0x3F4000`)
-
-Each bank starts with a 20-byte Little-Endian header followed by a `postcard`-serialized `heapless::Vec<BondInformation, 32>` (word-aligned with `0xFF` tail padding):
-
-| Offset | Length | Field | Description |
-| --- | --- | --- | --- |
-| `0` | 4 | `magic` | ASCII `"EBOT"` (`[0x45, 0x42, 0x4F, 0x54]`) |
-| `4` | 2 | `version` | Format version (`1u16` LE) |
-| `6` | 2 | `count` | Number of stored peer bonds (`0..=32`, `u16` LE) |
-| `8` | 4 | `sequence` | Monotonic commit counter (`>= 1`, `u32` LE) |
-| `12` | 4 | `payload_len` | Exact byte length of `postcard` payload (`u32` LE) |
-| `16` | 4 | `crc32` | IEEE 802.3 CRC-32 over `bytes[0..16] || payload[0..payload_len]` (`u32` LE) |
-| `20` | `payload_len` | `payload` | `postcard`-encoded `Vec<BondInformation, 32>` (LTK, Identity/IRK, security level) |
-
-On every mutation, `BondStore` erases and writes the **inactive** bank with `sequence + 1`. On boot, `BondStore::load` validates both banks' magic, version, count, and CRC-32, choosing the valid bank with the highest sequence number. If a write was torn by power loss, the previous bank is automatically recovered intact.
-
----
-
-## 5. `app_cfg` Reserved Downstream Region (`0x3F8000`, `32 KB`)
-
-- **Offset:** `0x3F8000` (`esp32_ble_ota::APP_CFG_OFFSET`)
-- **Size:** `0x008000` (`32 KB` = 8 erase sectors, `esp32_ble_ota::APP_CFG_SIZE`)
-- **Partition SubType:** `0x81` (`esp32_ble_ota::partitions::APP_CFG_SUBTYPE`)
-- **Guarantee:** Neither `ble-ota-bootstrap` nor any module in `esp32-ble-ota` ever reads, writes, or erases any address inside `0x3F8000..=0x3FFFFF`. Downstream firmwares own this region completely and should access it through the shared [`esp_flash::SharedFlash`](../src/esp_flash.rs) mutex so Flash operations remain serialized with BLE OTA and `bond_store`.

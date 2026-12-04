@@ -10,13 +10,11 @@ use embassy_sync::watch::{Receiver, Sender, Watch};
 /// Public lifecycle state of the OTA subsystem.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OtaState {
-    /// No OTA session or pairing window active; normal operation.
+    /// No OTA session active; normal operation.
     Idle,
-    /// Physical `BOOT` button long-press opened the temporary pairing window.
-    PairingOpen,
-    /// `START` accepted; erasing inactive OTA Flash partition sectors.
+    /// `START` accepted with `erase_full_slot = true`; erasing inactive OTA Flash partition sectors.
     ErasingTarget,
-    /// Receiving and flushing 4 KB firmware windows (or verifying SHA-256 on `COMMIT`).
+    /// Receiving, CRC-checking, and flushing 4 KB firmware windows (or validating on `COMMIT`).
     Transferring,
     /// `COMMIT` succeeded and `otadata` switched; clean system reboot is imminent.
     Rebooting,
@@ -31,7 +29,7 @@ impl Default for OtaState {
 /// Broadcast channel exposing non-blocking [`OtaState`] transitions to up to `N` subscribers.
 ///
 /// Defaults to `N = 4` concurrent observers (e.g., LED driver, application pause controller,
-/// telemetry logger, and pairing monitor).
+/// telemetry logger).
 pub struct OtaStateChannel<const N: usize = 4> {
     watch: Watch<CriticalSectionRawMutex, OtaState, N>,
 }

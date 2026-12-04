@@ -1,33 +1,10 @@
-//! Shared BLE Legacy + BLE 5.0 Extended Advertising firmware-identity broadcast & active-partition SHA-256.
+//! Shared BLE Legacy + BLE 5.0 Extended Advertising firmware-identity broadcast,
+//! ESP-IDF application binary validation, and active-partition SHA-256.
 //!
 //! Defines a single uniform wire convention shared across `ble-ota-bootstrap` and every
 //! downstream firmware (such as `plante`) so both **Bluetooth 4.2** passive scanners (e.g.
 //! Raspberry Pi Zero 2 W / `laconciergerie`) and **Bluetooth 5.x** scanners / OTA watchers can
 //! discover every device and parse its firmware identity.
-//!
-//! ## Dual-Set Advertising Layout (2 Concurrent Sets, Same Public `BD_ADDR`)
-//!
-//! `esp32-ble-ota` advertises two coordinated sets via
-//! `peripheral.advertise_ext(&sets, &mut handles)` under the chip's canonical Public `BD_ADDR`:
-//!
-//! 1. **Set 0 — Legacy Connectable & Scannable (`ConnectableScannableUndirected`, `ADV_IND` ≤ 31 B + `SCAN_RSP` ≤ 31 B):**
-//!    - Visible to **all Bluetooth 4.2 and 5.x scanners**.
-//!    - `ADV_IND`:
-//!      - `Flags` (`0x01`): `LE General Discoverable | BR/EDR Not Supported` (3 B)
-//!      - Application AD structures (e.g., BTHome v2 service data in `plante`, or 128-bit OTA
-//!        Service UUID in `ble-ota-bootstrap`)
-//!      - `Manufacturer Specific Data` (`0xFF`, Company ID `0xFFFF`) — **Compact Firmware Identity**
-//!        (`[0x4F ('O'), 0x01 (ver), 0x01 (short), sha256_hex[0..8], fw_name_utf8...]`) when it
-//!        fits in the remaining `ADV_IND` budget (e.g. `3 + 7 + 21 = 31 B` exact for `plante`)
-//!    - `SCAN_RSP`:
-//!      - `Complete Local Name` (`0x09`, or UTF-8-safe `Shortened Local Name` `0x08` if > 29 B)
-//!      - Compact Firmware Identity if it did not fit in `ADV_IND` and fits in `SCAN_RSP`
-//!
-//! 2. **Set 1 — Extended Scannable (`ExtNonconnectableScannableUndirected`, `AUX_SCAN_RSP`, ≤ 251 B):**
-//!    - `Manufacturer Specific Data` (`0xFF`, Company ID `0xFFFF`) — **Full Firmware Identity**:
-//!      `[0x4F ('O'), 0x01 (ver), 0x02 (full), sha256_hex[0..64], fw_name_utf8...]`
-//!      (complete 64-character lowercase ASCII hex SHA-256 of the running `firmware.bin` + UTF-8
-//!      firmware name)
 
 use embedded_storage::nor_flash::ReadNorFlash;
 use heapless::String;
@@ -51,13 +28,13 @@ pub const IDENTITY_MAGIC: u8 = 0x4F;
 /// Wire format version for the shared firmware-identity broadcast payload.
 pub const IDENTITY_VERSION: u8 = 0x01;
 
-/// Record kind for the compact identity carried in connectable `AUX_ADV_IND` (8-char hex prefix).
+/// Record kind for the compact identity carried in legacy `ADV_IND` / `SCAN_RSP` (8-char hex prefix).
 pub const IDENTITY_KIND_SHORT: u8 = 0x01;
 
-/// Record kind for the full identity carried in scannable `AUX_SCAN_RSP` (64-char full hex).
+/// Record kind for the full identity carried in extended `AUX_SCAN_RSP` (64-char full hex).
 pub const IDENTITY_KIND_FULL: u8 = 0x02;
 
-/// Number of leading lowercase ASCII hex characters broadcast in the compact `AUX_ADV_IND` record.
+/// Number of leading lowercase ASCII hex characters broadcast in the compact record.
 pub const SHORT_SHA256_HEX_LEN: usize = 8;
 
 /// Number of lowercase ASCII hex characters in a complete SHA-256 digest (`AUX_SCAN_RSP`).
@@ -76,13 +53,17 @@ pub const MAX_GATT_IDENTITY_LEN: usize = 32 + MAX_FIRMWARE_NAME_LEN;
 const MFG_HEADER_LEN: usize = 3;
 
 /// ESP-IDF application binary header magic byte (`0xE9`).
-const ESP_IMAGE_HEADER_MAGIC: u8 = 0xE9;
+pub const ESP_IMAGE_HEADER_MAGIC: u8 = 0xE9;
 /// Size of `esp_image_header_t` in bytes.
-const ESP_IMAGE_HEADER_LEN: usize = 24;
+pub const ESP_IMAGE_HEADER_LEN: usize = 24;
 /// Size of `esp_image_segment_header_t` in bytes (`load_addr: u32, data_len: u32`).
-const ESP_IMAGE_SEGMENT_HEADER_LEN: usize = 8;
+pub const ESP_IMAGE_SEGMENT_HEADER_LEN: usize = 8;
+/// Maximum segment count supported by ESP-IDF's 2nd-stage bootloader (`ESP_IMAGE_MAX_SEGMENTS`).
+pub const ESP_IMAGE_MAX_SEGMENTS: usize = 16;
+/// Initial XOR checksum seed defined by ESP-IDF (`ESP_CHECKSUM_MAGIC`).
+pub const ESP_IMAGE_CHECKSUM_MAGIC: u8 = 0xEF;
 /// Size of the appended ESP-IDF SHA-256 trailer in bytes when `hash_appended != 0`.
-const ESP_IMAGE_HASH_TRAILER_LEN: u32 = 32;
+pub const ESP_IMAGE_HASH_TRAILER_LEN: u32 = 32;
 
 /// Word-aligned 4 KB buffer for streaming Flash reads during active-partition SHA-256 hashing.
 #[repr(C, align(4))]
@@ -101,14 +82,40 @@ pub enum IdentityError {
     MalformedRecord,
 }
 
-/// Errors returned while parsing an ESP-IDF image header or hashing an active OTA partition.
+/// Errors returned while parsing or validating an ESP-IDF application image in Flash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageHashError<E> {
     /// Underlying SPI Flash read error.
     Flash(E),
-    /// Partition does not begin with a valid ESP-IDF `0xE9` image header or segment chain exceeds
-    /// the partition capacity.
+    /// Partition does not begin with a valid ESP-IDF `0xE9` image header, segment chain is invalid,
+    /// or image length does not match expected bounds.
     InvalidImageHeader,
+    /// Image `chip_id` does not match the running ESP32 SoC.
+    ChipIdMismatch {
+        /// Expected `esp_chip_id_t` for the running chip.
+        expected: u16,
+        /// Actual `chip_id` found in the image header.
+        found: u16,
+    },
+    /// ESP-IDF XOR checksum byte at the end of the padded segment block did not match.
+    ChecksumMismatch,
+    /// Appended 32-byte ESP-IDF SHA-256 body hash trailer did not match the image body.
+    AppendedHashMismatch,
+}
+
+/// Parsed summary of a validated ESP-IDF application image header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EspImageSummary {
+    /// Target `esp_chip_id_t` declared in the image header (`hdr[12..14]` LE).
+    pub chip_id: u16,
+    /// Number of ELF segments in the image (`1..=16`).
+    pub segment_count: u8,
+    /// Byte length up to and including the 16-byte aligned XOR checksum byte (before optional SHA-256).
+    pub padded_len: u32,
+    /// Whether the 32-byte ESP-IDF SHA-256 body hash trailer is appended.
+    pub hash_appended: bool,
+    /// Total exact byte length of the `firmware.bin` image.
+    pub total_len: u32,
 }
 
 /// Shared firmware archetype identity: static firmware name + full 32-byte active-partition SHA-256.
@@ -220,14 +227,14 @@ impl FirmwareIdentity {
 /// Decoded shared firmware identity record parsed from Manufacturer Specific Data (`0xFF`, CID `0xFFFF`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecodedIdentity {
-    /// Compact record from connectable `AUX_ADV_IND` carrying an 8-char lowercase hex prefix.
+    /// Compact record from legacy `ADV_IND` / `SCAN_RSP` carrying an 8-char lowercase hex prefix.
     Short {
         /// First 8 lowercase ASCII hex characters of the active-partition SHA-256.
         sha256_hex_prefix: [u8; SHORT_SHA256_HEX_LEN],
         /// Static UTF-8 firmware archetype name.
         firmware_name: String<MAX_FIRMWARE_NAME_LEN>,
     },
-    /// Full record from scannable `AUX_SCAN_RSP` carrying the complete 64-char lowercase hex SHA-256.
+    /// Full record from extended `AUX_SCAN_RSP` carrying the complete 64-char lowercase hex SHA-256.
     Full {
         /// Complete 64 lowercase ASCII hex characters of the active-partition SHA-256.
         sha256_hex: [u8; FULL_SHA256_HEX_LEN],
@@ -305,21 +312,21 @@ impl DecodedIdentity {
 const LEGACY_ADV_LIMIT: usize = 31;
 
 /// Encoded dual-set advertising payloads:
-/// - **Set 0**: Legacy Connectable & Scannable (`ADV_IND` ≤ 31 B + `SCAN_RSP` ≤ 31 B) for full
+/// - **Set 0**: Legacy Connectable & Scannable (`ADV_IND` <= 31 B + `SCAN_RSP` <= 31 B) for full
 ///   Bluetooth 4.2 (`laconciergerie` / Raspberry Pi) + 5.x compatibility.
-/// - **Set 1**: BLE 5.0 Extended Scannable (`AUX_SCAN_RSP` ≤ 251 B) carrying the full 64-char
+/// - **Set 1**: BLE 5.0 Extended Scannable (`AUX_SCAN_RSP` <= 251 B) carrying the full 64-char
 ///   SHA-256 firmware identity for BT 5.x scanners.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtendedAdvertisementPair {
-    /// Raw legacy `ADV_IND` payload for Set 0 (≤ 31 bytes: Flags + app data + optional short identity).
+    /// Raw legacy `ADV_IND` payload for Set 0 (<= 31 bytes: Flags + app data + optional short identity).
     pub adv_data: [u8; LEGACY_ADV_LIMIT],
     /// Valid byte length inside [`Self::adv_data`] (`<= 31`).
     pub adv_len: usize,
-    /// Raw legacy `SCAN_RSP` payload for Set 0 (≤ 31 bytes: Local Name + optional short identity).
+    /// Raw legacy `SCAN_RSP` payload for Set 0 (<= 31 bytes: Local Name + optional short identity).
     pub legacy_scan_data: [u8; LEGACY_ADV_LIMIT],
     /// Valid byte length inside [`Self::legacy_scan_data`] (`<= 31`).
     pub legacy_scan_len: usize,
-    /// Raw extended `AUX_SCAN_RSP` payload for Set 1 (≤ 251 bytes: full 64-char hex SHA-256 + fw name).
+    /// Raw extended `AUX_SCAN_RSP` payload for Set 1 (<= 251 bytes: full 64-char hex SHA-256 + fw name).
     pub scan_data: [u8; EXT_ADV_MAX_LEN],
     /// Valid byte length inside [`Self::scan_data`].
     pub scan_len: usize,
@@ -327,16 +334,7 @@ pub struct ExtendedAdvertisementPair {
 
 impl ExtendedAdvertisementPair {
     /// Build a uniform Legacy + BLE 5 Extended Advertising pair shared by `ble-ota-bootstrap` and
-    /// all downstream firmwares:
-    ///
-    /// - **Set 0 (`ADV_IND`, legacy connectable, ≤ 31 B):** Flags + `extra_adv_structures` +
-    ///   Compact Firmware Identity (`0xFF`, CID `0xFFFF`, 8-char hex SHA-256 + firmware name) when
-    ///   it fits within the 31-byte legacy budget.
-    /// - **Set 0 (`SCAN_RSP`, legacy scannable, ≤ 31 B):** Complete Local Name (`0x09`, or
-    ///   UTF-8-safe Shortened Local Name `0x08` if > 29 bytes), plus Compact Firmware Identity if
-    ///   it did not fit in `ADV_IND` and fits in `SCAN_RSP`.
-    /// - **Set 1 (`AUX_SCAN_RSP`, extended scannable, ≤ 251 B):** Full Firmware Identity (`0xFF`,
-    ///   CID `0xFFFF`, 64-char hex SHA-256 + firmware name).
+    /// all downstream firmwares.
     pub fn build(
         local_name: &str,
         identity: &FirmwareIdentity,
@@ -420,11 +418,7 @@ impl ExtendedAdvertisementPair {
         })
     }
 
-    /// Build the canonical Legacy + Extended Advertising pair for `ble-ota-bootstrap`:
-    ///
-    /// - Set 0 Legacy `ADV_IND`: Flags + Complete 128-bit OTA Service UUID (zero BTHome data).
-    /// - Set 0 Legacy `SCAN_RSP`: Complete Local Name `"ESP32-BLE-OTA"`.
-    /// - Set 1 Extended `AUX_SCAN_RSP`: Full Firmware Identity (64-char hex SHA-256 + `"ble-ota-bootstrap"`).
+    /// Build the canonical Legacy + Extended Advertising pair for `ble-ota-bootstrap`.
     pub fn build_bootstrap(identity: &FirmwareIdentity) -> Result<Self, AdvertisementDataError> {
         Self::build(
             BOOTSTRAP_DEVICE_NAME,
@@ -433,25 +427,23 @@ impl ExtendedAdvertisementPair {
         )
     }
 
-    /// Slice of encoded legacy `ADV_IND` bytes (Set 0, ≤ 31 B).
+    /// Slice of encoded legacy `ADV_IND` bytes (Set 0, <= 31 B).
     pub fn adv_bytes(&self) -> &[u8] {
         &self.adv_data[..self.adv_len]
     }
 
-    /// Slice of encoded legacy `SCAN_RSP` bytes (Set 0, ≤ 31 B).
+    /// Slice of encoded legacy `SCAN_RSP` bytes (Set 0, <= 31 B).
     pub fn legacy_scan_bytes(&self) -> &[u8] {
         &self.legacy_scan_data[..self.legacy_scan_len]
     }
 
-    /// Slice of encoded extended `AUX_SCAN_RSP` bytes (Set 1, ≤ 251 B).
+    /// Slice of encoded extended `AUX_SCAN_RSP` bytes (Set 1, <= 251 B).
     pub fn scan_bytes(&self) -> &[u8] {
         &self.scan_data[..self.scan_len]
     }
 
     /// Build the 2-element `trouble-host` [`AdvertisementSet`] array ready for
-    /// `peripheral.advertise_ext(&sets, &mut handles)` and `update_adv_data_ext`:
-    /// - Set 0: Legacy `ConnectableScannableUndirected` (`ADV_IND` + `SCAN_RSP`, BT 4.2 + 5.x).
-    /// - Set 1: Extended `ExtNonconnectableScannableUndirected` (`AUX_SCAN_RSP`, BT 5.x).
+    /// `peripheral.advertise_ext(&sets, &mut handles)`.
     pub fn as_advertisement_sets(&self, params: AdvertisementParameters) -> [AdvertisementSet<'_>; 2] {
         [
             AdvertisementSet {
@@ -487,13 +479,13 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &[u8] {
 }
 
 /// Parse the ESP-IDF application binary header (`0xE9` + segment headers + 16-byte checksum pad
-/// + optional 32-byte appended SHA-256 trailer) at `slot_offset` to determine the exact byte length
-/// of the `firmware.bin` image stored in that partition.
-pub fn parse_esp_image_total_len<F: ReadNorFlash>(
+/// + optional 32-byte appended SHA-256 trailer) at `slot_offset` to determine its structure and
+/// exact byte length.
+pub fn parse_esp_image_summary<F: ReadNorFlash>(
     flash: &mut F,
     slot_offset: u32,
     slot_size: u32,
-) -> Result<u32, ImageHashError<F::Error>> {
+) -> Result<EspImageSummary, ImageHashError<F::Error>> {
     if slot_size < ESP_IMAGE_HEADER_LEN as u32 {
         return Err(ImageHashError::InvalidImageHeader);
     }
@@ -507,9 +499,10 @@ pub fn parse_esp_image_total_len<F: ReadNorFlash>(
         return Err(ImageHashError::InvalidImageHeader);
     }
 
-    let segment_count = hdr[1] as usize;
+    let segment_count = hdr[1];
+    let chip_id = u16::from_le_bytes([hdr[12], hdr[13]]);
     let hash_appended = hdr[23] != 0;
-    if segment_count == 0 || segment_count > 32 {
+    if segment_count == 0 || (segment_count as usize) > ESP_IMAGE_MAX_SEGMENTS {
         return Err(ImageHashError::InvalidImageHeader);
     }
 
@@ -528,6 +521,9 @@ pub fn parse_esp_image_total_len<F: ReadNorFlash>(
             .read(slot_offset + rel_offset, &mut seg_hdr)
             .map_err(ImageHashError::Flash)?;
         let data_len = u32::from_le_bytes([seg_hdr[4], seg_hdr[5], seg_hdr[6], seg_hdr[7]]);
+        if data_len % 4 != 0 {
+            return Err(ImageHashError::InvalidImageHeader);
+        }
 
         rel_offset = seg_end_hdr
             .checked_add(data_len)
@@ -555,7 +551,125 @@ pub fn parse_esp_image_total_len<F: ReadNorFlash>(
         return Err(ImageHashError::InvalidImageHeader);
     }
 
-    Ok(total_len)
+    Ok(EspImageSummary {
+        chip_id,
+        segment_count,
+        padded_len,
+        hash_appended,
+        total_len,
+    })
+}
+
+/// Convenience wrapper returning only the exact byte length of the ESP-IDF image at `slot_offset`.
+pub fn parse_esp_image_total_len<F: ReadNorFlash>(
+    flash: &mut F,
+    slot_offset: u32,
+    slot_size: u32,
+) -> Result<u32, ImageHashError<F::Error>> {
+    Ok(parse_esp_image_summary(flash, slot_offset, slot_size)?.total_len)
+}
+
+/// Perform full ESP-IDF bootloader-grade validation of an application binary stored at
+/// `[slot_offset, slot_offset + image_size)`:
+///
+/// 1. Validates magic `0xE9`, segment count (`1..=16`), 4-byte-aligned segment lengths, and exact
+///    `total_len == image_size`.
+/// 2. If `expected_chip_id` is `Some(id)`, verifies `hdr.chip_id == id`.
+/// 3. Computes and verifies the ESP-IDF XOR checksum (`0xEF` XOR'd over every segment data byte)
+///    against the byte at `padded_len - 1`.
+/// 4. If `hash_appended != 0`, verifies the appended 32-byte SHA-256 trailer matches
+///    `SHA-256(image[0..padded_len])`.
+///
+/// Returns `(summary, full_file_sha256)` where `full_file_sha256` matches `sha256sum firmware.bin`.
+pub fn validate_esp_image<F: ReadNorFlash>(
+    flash: &mut F,
+    slot_offset: u32,
+    image_size: u32,
+    expected_chip_id: Option<u16>,
+) -> Result<(EspImageSummary, [u8; 32]), ImageHashError<F::Error>> {
+    let summary = parse_esp_image_summary(flash, slot_offset, image_size)?;
+    if summary.total_len != image_size {
+        return Err(ImageHashError::InvalidImageHeader);
+    }
+    if let Some(expected) = expected_chip_id {
+        if summary.chip_id != expected {
+            return Err(ImageHashError::ChipIdMismatch {
+                expected,
+                found: summary.chip_id,
+            });
+        }
+    }
+
+    let mut buf = AlignedReadBuf {
+        bytes: [0u8; FLASH_SECTOR_SIZE],
+    };
+
+    // Walk segments to compute ESP-IDF XOR checksum over segment payload bytes only.
+    let mut xor_checksum: u8 = ESP_IMAGE_CHECKSUM_MAGIC;
+    let mut rel: u32 = ESP_IMAGE_HEADER_LEN as u32;
+    let mut seg_hdr = [0u8; ESP_IMAGE_SEGMENT_HEADER_LEN];
+
+    for _ in 0..summary.segment_count {
+        flash
+            .read(slot_offset + rel, &mut seg_hdr)
+            .map_err(ImageHashError::Flash)?;
+        let data_len = u32::from_le_bytes([seg_hdr[4], seg_hdr[5], seg_hdr[6], seg_hdr[7]]);
+        rel += ESP_IMAGE_SEGMENT_HEADER_LEN as u32;
+
+        let mut seg_rem = data_len;
+        while seg_rem > 0 {
+            let chunk = (seg_rem as usize).min(FLASH_SECTOR_SIZE);
+            flash
+                .read(slot_offset + rel, &mut buf.bytes[..chunk])
+                .map_err(ImageHashError::Flash)?;
+            for &b in &buf.bytes[..chunk] {
+                xor_checksum ^= b;
+            }
+            rel += chunk as u32;
+            seg_rem -= chunk as u32;
+        }
+    }
+
+    // Read the 16-byte aligned checksum byte at `summary.padded_len - 1`.
+    let checksum_word_off = (summary.padded_len - 1) & !3;
+    let checksum_byte_idx = ((summary.padded_len - 1) & 3) as usize;
+    let mut word = [0u8; 4];
+    flash
+        .read(slot_offset + checksum_word_off, &mut word)
+        .map_err(ImageHashError::Flash)?;
+    if word[checksum_byte_idx] != xor_checksum {
+        return Err(ImageHashError::ChecksumMismatch);
+    }
+
+    // Compute body SHA-256 (0..padded_len) and complete-file SHA-256 (0..total_len).
+    let mut body_hasher = Sha256::new();
+    let mut offset: u32 = 0;
+    while offset < summary.padded_len {
+        let to_read = ((summary.padded_len - offset) as usize).min(FLASH_SECTOR_SIZE);
+        let aligned_read = align_up_word(to_read);
+        flash
+            .read(slot_offset + offset, &mut buf.bytes[..aligned_read])
+            .map_err(ImageHashError::Flash)?;
+        body_hasher.update(&buf.bytes[..to_read]);
+        offset += to_read as u32;
+    }
+
+    let full_sha256: [u8; 32] = if summary.hash_appended {
+        let mut trailer = [0u8; ESP_IMAGE_HASH_TRAILER_LEN as usize];
+        flash
+            .read(slot_offset + summary.padded_len, &mut trailer)
+            .map_err(ImageHashError::Flash)?;
+        let expected_body_hash: [u8; 32] = body_hasher.clone().finalize().into();
+        if expected_body_hash != trailer {
+            return Err(ImageHashError::AppendedHashMismatch);
+        }
+        body_hasher.update(&trailer);
+        body_hasher.finalize().into()
+    } else {
+        body_hasher.finalize().into()
+    };
+
+    Ok((summary, full_sha256))
 }
 
 /// Compute the exact `(image_len, sha256)` of the ESP-IDF `firmware.bin` image stored in the

@@ -1,20 +1,25 @@
-//! Canonical 4 MB Flash partition geometry and A/B OTA slot definitions.
+//! Standard ESPHome / Arduino-ESP32 compatible 4 MB Flash partition geometry, A/B OTA slot
+//! definitions, and ESP-IDF chip IDs.
 //!
 //! These constants mirror [`partitions.csv`](../partitions.csv) and are shared across all
 //! supported BLE-capable ESP32 chips (ESP32-C3, ESP32-C6, ESP32-S3, ESP32-C2, ESP32-H2).
 //!
-//! ## Flash Layout Summary (`4 MB = 0x0040_0000`)
+//! On ESP32 hardware, [`crate::esp_flash::EspOtaFlashBackend`] and
+//! [`crate::esp_flash::find_nvs_region`] always discover the actual partition offsets and sizes
+//! dynamically from the on-Flash ESP-IDF partition table so this firmware works out-of-the-box on
+//! any standard 4 MB (or larger) ESPHome, Arduino-ESP32, or ESP-IDF OTA partition layout.
+//!
+//! ## Standard 4 MB Flash Layout Summary (`4 MB = 0x0040_0000`)
 //!
 //! | Region       | Offset     | Size       | Sectors | Role |
 //! | ------------ | ---------- | ---------- | ------- | ---- |
 //! | Bootloader   | `0x000000` | `0x008000` | 8       | 2nd-stage ESP-IDF bootloader (32 KB) |
 //! | Part. Table  | `0x008000` | `0x001000` | 1       | Partition table binary (4 KB) |
-//! | `otadata`    | `0x009000` | `0x002000` | 2       | Atomic A/B boot slot selection (8 KB) |
-//! | *(Gap)*      | `0x00B000` | `0x005000` | 5       | Alignment gap for 64 KB MMU page alignment |
-//! | `ota_0`      | `0x010000` | `0x1F0000` | 496     | Symmetric OTA application slot 0 (1,984 KB) |
-//! | `ota_1`      | `0x200000` | `0x1F0000` | 496     | Symmetric OTA application slot 1 (1,984 KB) |
-//! | `bond_store` | `0x3F0000` | `0x008000` | 8       | Persistent 32-peer BLE bond storage (32 KB) |
-//! | `app_cfg`    | `0x3F8000` | `0x008000` | 8       | Reserved for downstream firmware (32 KB, untouched) |
+//! | `nvs`        | `0x009000` | `0x005000` | 5       | Standard NVS / application config store (20 KB) |
+//! | `otadata`    | `0x00E000` | `0x002000` | 2       | Atomic A/B boot slot selection & rollback (8 KB) |
+//! | `app0`/`ota_0` | `0x010000` | `0x1C0000` | 448   | Symmetric OTA application slot 0 (1,792 KB) |
+//! | `app1`/`ota_1` | `0x1D0000` | `0x1C0000` | 448   | Symmetric OTA application slot 1 (1,792 KB) |
+//! | `spiffs`     | `0x390000` | `0x070000` | 112     | Standard ESPHome/ESP-IDF compatibility slot (448 KB) |
 
 /// Minimum supported SPI Flash capacity in bytes (4 MB).
 pub const FLASH_MIN_CAPACITY: u32 = 0x0040_0000;
@@ -40,8 +45,17 @@ pub const PARTITION_TABLE_OFFSET: u32 = 0x0000_8000;
 /// Size of the partition table sector (4 KB).
 pub const PARTITION_TABLE_SIZE: u32 = 0x0000_1000;
 
-/// Offset of the `otadata` partition (`data, ota`).
-pub const OTADATA_OFFSET: u32 = 0x0000_9000;
+/// Offset of the standard `nvs` partition (`data, nvs`).
+pub const NVS_OFFSET: u32 = 0x0000_9000;
+
+/// Size of the standard `nvs` partition in ESPHome / Arduino-ESP32 4 MB layouts (20 KB = 5 sectors).
+pub const NVS_SIZE: u32 = 0x0000_5000;
+
+/// Minimum `nvs` partition size required for dual-sector atomic config storage (8 KB = 2 sectors).
+pub const NVS_MIN_SIZE: u32 = 0x0000_2000;
+
+/// Offset of the standard `otadata` partition (`data, ota`) in ESPHome / Arduino-ESP32 layouts.
+pub const OTADATA_OFFSET: u32 = 0x0000_E000;
 
 /// Size of the `otadata` partition (8 KB = 2 sectors for atomic ping-pong switching).
 pub const OTADATA_SIZE: u32 = 0x0000_2000;
@@ -50,33 +64,69 @@ pub const OTADATA_SIZE: u32 = 0x0000_2000;
 pub const OTA_0_OFFSET: u32 = 0x0001_0000;
 
 /// Offset of symmetric application slot 1 (`app, ota_1`, 64 KB aligned).
-pub const OTA_1_OFFSET: u32 = 0x0020_0000;
+pub const OTA_1_OFFSET: u32 = 0x001D_0000;
 
-/// Capacity of each symmetric OTA application slot (1,984 KB = 2,031,616 bytes).
-pub const OTA_SLOT_SIZE: u32 = 0x001F_0000;
+/// Capacity of each symmetric OTA application slot (1,792 KB = 1,835,008 bytes).
+pub const OTA_SLOT_SIZE: u32 = 0x001C_0000;
 
-/// Offset of the dedicated BLE bond storage partition (`data, 0x80`).
-pub const BOND_STORE_OFFSET: u32 = 0x003F_0000;
+/// Offset of the standard ESPHome/ESP-IDF `spiffs` compatibility partition (`data, spiffs`).
+pub const SPIFFS_OFFSET: u32 = 0x0039_0000;
 
-/// Size of `bond_store` (32 KB = 8 sectors: dual 16 KB atomic banks).
-pub const BOND_STORE_SIZE: u32 = 0x0000_8000;
+/// Size of the `spiffs` compatibility partition (448 KB = 112 sectors).
+pub const SPIFFS_SIZE: u32 = 0x0007_0000;
 
-/// Offset of the reserved downstream configuration partition (`data, 0x81`).
-///
-/// `esp32-ble-ota` never reads, writes, or erases this region.
-pub const APP_CFG_OFFSET: u32 = 0x003F_8000;
+/// Official ESP-IDF image header `chip_id` (`esp_chip_id_t`, bytes `12..14` LE of `0xE9` header).
+pub mod chip_id {
+    /// ESP32 (`0x0000`).
+    pub const ESP32: u16 = 0x0000;
+    /// ESP32-S2 (`0x0002`).
+    pub const ESP32S2: u16 = 0x0002;
+    /// ESP32-C3 (`0x0005`).
+    pub const ESP32C3: u16 = 0x0005;
+    /// ESP32-S3 (`0x0009`).
+    pub const ESP32S3: u16 = 0x0009;
+    /// ESP32-C2 (`0x000C`).
+    pub const ESP32C2: u16 = 0x000C;
+    /// ESP32-C6 (`0x000D`).
+    pub const ESP32C6: u16 = 0x000D;
+    /// ESP32-H2 (`0x0010`).
+    pub const ESP32H2: u16 = 0x0010;
+}
 
-/// Size of `app_cfg` (32 KB = 8 sectors).
-pub const APP_CFG_SIZE: u32 = 0x0000_8000;
-
-/// ESP-IDF data partition subtype for `bond_store` (`data, undefined` = `0x06`).
-pub const BOND_STORE_SUBTYPE: u8 = 0x06;
-
-/// ESP-IDF data partition subtype for `app_cfg` (`data, undefined` = `0x06`).
-pub const APP_CFG_SUBTYPE: u8 = 0x06;
-
-/// Maximum number of simultaneous persistent BLE peer bonds supported in `bond_store`.
-pub const MAX_BONDS: usize = 32;
+/// Returns the expected ESP-IDF `chip_id` for the currently selected Cargo chip feature, or `None`
+/// on host builds without a chip feature enabled.
+pub const fn current_target_chip_id() -> Option<u16> {
+    #[cfg(feature = "esp32c3")]
+    {
+        return Some(chip_id::ESP32C3);
+    }
+    #[cfg(feature = "esp32c6")]
+    {
+        return Some(chip_id::ESP32C6);
+    }
+    #[cfg(feature = "esp32s3")]
+    {
+        return Some(chip_id::ESP32S3);
+    }
+    #[cfg(feature = "esp32c2")]
+    {
+        return Some(chip_id::ESP32C2);
+    }
+    #[cfg(feature = "esp32h2")]
+    {
+        return Some(chip_id::ESP32H2);
+    }
+    #[cfg(not(any(
+        feature = "esp32c3",
+        feature = "esp32c6",
+        feature = "esp32s3",
+        feature = "esp32c2",
+        feature = "esp32h2",
+    )))]
+    {
+        None
+    }
+}
 
 /// Descriptor for a contiguous Flash partition region.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,25 +172,24 @@ impl PartitionRegion {
     }
 }
 
-/// Canonical region descriptors matching `partitions.csv`.
+/// Standard region descriptor for `nvs` (`0x009000`, 20 KB).
+pub const REGION_NVS: PartitionRegion = PartitionRegion::new(NVS_OFFSET, NVS_SIZE);
+/// Standard region descriptor for `otadata` (`0x00E000`, 8 KB).
 pub const REGION_OTADATA: PartitionRegion = PartitionRegion::new(OTADATA_OFFSET, OTADATA_SIZE);
-/// Canonical region descriptor for `ota_0`.
+/// Standard region descriptor for `app0` / `ota_0` (`0x010000`, 1,792 KB).
 pub const REGION_OTA_0: PartitionRegion = PartitionRegion::new(OTA_0_OFFSET, OTA_SLOT_SIZE);
-/// Canonical region descriptor for `ota_1`.
+/// Standard region descriptor for `app1` / `ota_1` (`0x1D0000`, 1,792 KB).
 pub const REGION_OTA_1: PartitionRegion = PartitionRegion::new(OTA_1_OFFSET, OTA_SLOT_SIZE);
-/// Canonical region descriptor for `bond_store`.
-pub const REGION_BOND_STORE: PartitionRegion =
-    PartitionRegion::new(BOND_STORE_OFFSET, BOND_STORE_SIZE);
-/// Canonical region descriptor for `app_cfg` (reserved for downstream firmwares).
-pub const REGION_APP_CFG: PartitionRegion = PartitionRegion::new(APP_CFG_OFFSET, APP_CFG_SIZE);
+/// Standard region descriptor for `spiffs` (`0x390000`, 448 KB).
+pub const REGION_SPIFFS: PartitionRegion = PartitionRegion::new(SPIFFS_OFFSET, SPIFFS_SIZE);
 
 /// Symmetric A/B OTA application slot identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum OtaSlot {
-    /// Application slot 0 (`ota_0` at `0x010000`).
+    /// Application slot 0 (`ota_0` / `app0`).
     Slot0 = 0,
-    /// Application slot 1 (`ota_1` at `0x200000`).
+    /// Application slot 1 (`ota_1` / `app1`).
     Slot1 = 1,
 }
 
@@ -158,7 +207,7 @@ impl OtaSlot {
         self as u8
     }
 
-    /// Canonical Flash region for this slot according to `partitions.csv`.
+    /// Standard Flash region for this slot according to `partitions.csv`.
     pub const fn canonical_region(self) -> PartitionRegion {
         match self {
             Self::Slot0 => REGION_OTA_0,
@@ -166,12 +215,12 @@ impl OtaSlot {
         }
     }
 
-    /// Canonical Flash start offset for this slot.
+    /// Standard Flash start offset for this slot.
     pub const fn canonical_offset(self) -> u32 {
         self.canonical_region().offset
     }
 
-    /// Canonical capacity in bytes for this slot.
+    /// Standard capacity in bytes for this slot.
     pub const fn canonical_size(self) -> u32 {
         self.canonical_region().size
     }

@@ -3,7 +3,7 @@ name = "esp32-ble-ota"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
-description = "no_std Embassy + trouble-host BLE OTA GATT service, A/B Flash switcher, persistent 32-peer bond store, and bootstrap firmware for the ESP32 BLE family"
+description = "no_std Embassy + trouble-host BLE OTA GATT service, A/B Flash switcher with rollback, ESP-IDF image validator, and bootstrap firmware for the ESP32 BLE family"
 license = "MIT OR Apache-2.0"
 
 [lib]
@@ -98,16 +98,12 @@ esp32h2 = [
 embassy-sync = "0.8"
 embassy-time = "0.5"
 embassy-futures = "0.1"
-embedded-hal = "1.0"
-embedded-hal-async = "1.0"
 embedded-storage = "0.3"
-heapless = { version = "0.9", features = ["serde"] }
+heapless = "0.9"
 sha2 = { version = "0.10", default-features = false }
-serde = { version = "1.0", default-features = false, features = ["derive"] }
-postcard = "1.1"
 bt-hci = "0.10"
 static_cell = "2.1"
-trouble-host = { version = "0.8", default-features = false, features = ["default-packet-pool", "default-packet-pool-mtu-512", "extended-advertising", "gatt", "peripheral", "security", "derive", "serde"] }
+trouble-host = { version = "0.8", default-features = false, features = ["default-packet-pool", "default-packet-pool-mtu-512", "extended-advertising", "gatt", "peripheral", "derive"] }
 
 # Optional ESP32 hardware stack (activated via chip features)
 embedded-io = { version = "0.7", optional = true }

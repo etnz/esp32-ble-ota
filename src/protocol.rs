@@ -1,11 +1,21 @@
-//! BLE GATT wire protocol definitions, opcodes, and Little-Endian codecs.
+//! BLE GATT wire protocol v2 definitions, opcodes, and Little-Endian codecs.
 //!
 //! All multi-byte integer fields are encoded in **Little-Endian (LE)** byte order.
+//!
+//! ## Protocol v2 Reliability Upgrades
+//! - **`READY [0x81, resume_offset: u32 LE]`**: Reports the starting byte offset (`0` for a fresh
+//!   transfer, or a 4 KB-aligned checkpoint offset when resuming an interrupted transfer of the
+//!   exact same `(image_size, sha256)`).
+//! - **`WINDOW_END [0x04, offset: u32 LE, len: u16 LE, crc32: u32 LE]`**: Sent by the central after
+//!   streaming a 4 KB (or final partial) window via `Write Without Response`. The peripheral checks
+//!   the received byte count and IEEE CRC-32; on match it erases/writes that single 4 KB sector and
+//!   notifies `CHUNK_ACK`, and on any dropped/corrupted packet it discards only the RAM window and
+//!   notifies `WINDOW_NAK [0x84, expected_offset: u32 LE]` for instant single-window retry.
 
 use crate::partitions::OtaSlot;
 
 /// Current OTA GATT wire protocol version reported in Device Info.
-pub const PROTOCOL_VERSION: u8 = 1;
+pub const PROTOCOL_VERSION: u8 = 2;
 
 /// Synchronized transfer window size in bytes (4 KB = one SPI Flash erase sector).
 pub const WINDOW_SIZE: usize = 4096;
@@ -34,13 +44,17 @@ pub const CMD_START: u8 = 0x01;
 pub const CMD_COMMIT: u8 = 0x02;
 /// Control Point command opcode: `ABORT` (`[0x03]`).
 pub const CMD_ABORT: u8 = 0x03;
+/// Control Point command opcode: `WINDOW_END` (`[0x04, offset: u32 LE, len: u16 LE, crc32: u32 LE]`).
+pub const CMD_WINDOW_END: u8 = 0x04;
 
-/// Control Point notification opcode: `READY` (`[0x81]`).
+/// Control Point notification opcode: `READY` (`[0x81, resume_offset: u32 LE]`).
 pub const EVT_READY: u8 = 0x81;
 /// Control Point notification opcode: `CHUNK_ACK` (`[0x82, bytes_written: u32 LE]`).
 pub const EVT_CHUNK_ACK: u8 = 0x82;
 /// Control Point notification opcode: `COMMIT_OK` (`[0x83]`).
 pub const EVT_COMMIT_OK: u8 = 0x83;
+/// Control Point notification opcode: `WINDOW_NAK` (`[0x84, expected_offset: u32 LE]`).
+pub const EVT_WINDOW_NAK: u8 = 0x84;
 /// Control Point notification opcode: `ERROR` (`[0xFF, error_code: u8]`).
 pub const EVT_ERROR: u8 = 0xFF;
 
@@ -50,6 +64,8 @@ pub const START_CMD_LEN: usize = 1 + 4 + 32;
 pub const COMMIT_CMD_LEN: usize = 1;
 /// Exact byte length of an `ABORT` command payload.
 pub const ABORT_CMD_LEN: usize = 1;
+/// Exact byte length of a `WINDOW_END` command payload.
+pub const WINDOW_END_CMD_LEN: usize = 1 + 4 + 2 + 4;
 /// Exact byte length of the `Device Info` characteristic payload.
 pub const DEVICE_INFO_LEN: usize = 1 + 1 + 4;
 /// Maximum byte length of any Control Point notification payload.
@@ -77,12 +93,12 @@ pub enum OtaErrorCode {
     IncompleteImage = 0x08,
     /// Transfer timed out waiting for the next packet or command.
     Timeout = 0x09,
-    /// Peer is not bonded/encrypted or not permitted to access OTA characteristics.
-    NotAuthorized = 0x0A,
     /// Atomic `otadata` boot-slot update failed.
     SlotSwitchError = 0x0B,
     /// Session was explicitly aborted by the central via `ABORT` (`0x03`).
     Aborted = 0x0C,
+    /// Written image failed ESP-IDF binary validation (magic, chip ID, segments, checksum, or hash trailer).
+    InvalidImage = 0x0D,
 }
 
 impl OtaErrorCode {
@@ -106,9 +122,9 @@ impl TryFrom<u8> for OtaErrorCode {
             0x07 => Ok(Self::WindowOverflow),
             0x08 => Ok(Self::IncompleteImage),
             0x09 => Ok(Self::Timeout),
-            0x0A => Ok(Self::NotAuthorized),
             0x0B => Ok(Self::SlotSwitchError),
             0x0C => Ok(Self::Aborted),
+            0x0D => Ok(Self::InvalidImage),
             _ => Err(()),
         }
     }
@@ -117,17 +133,27 @@ impl TryFrom<u8> for OtaErrorCode {
 /// Decoded command written by a BLE central to the **Control Point** characteristic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlCommand {
-    /// Start a new OTA update session.
+    /// Start (or resume) an OTA update session.
     Start {
         /// Total raw firmware image size in bytes.
         image_size: u32,
         /// Expected SHA-256 digest of the complete firmware image.
         sha256: [u8; 32],
     },
-    /// Verify the written firmware image via Flash readback SHA-256 and activate the new slot.
+    /// Verify the written firmware image (SHA-256 + ESP-IDF header/chip/checksum) and activate the new slot.
     Commit,
-    /// Abort the active OTA session, leaving `otadata` untouched.
+    /// Abort the active OTA session and clear any resume checkpoint, leaving `otadata` untouched.
     Abort,
+    /// Finalize the current 4 KB (or final partial) window, verifying byte count and IEEE CRC-32
+    /// before erasing and programming that Flash sector.
+    WindowEnd {
+        /// Expected byte offset of the start of this window within the firmware image.
+        offset: u32,
+        /// Exact byte length of this window (`1..=4096`).
+        len: u16,
+        /// IEEE 802.3 CRC-32 of the `len` window bytes.
+        crc32: u32,
+    },
 }
 
 impl ControlCommand {
@@ -155,6 +181,15 @@ impl ControlCommand {
                     return Err(OtaErrorCode::InvalidCommand);
                 }
                 Ok(Self::Abort)
+            }
+            CMD_WINDOW_END => {
+                if bytes.len() != WINDOW_END_CMD_LEN {
+                    return Err(OtaErrorCode::InvalidCommand);
+                }
+                let offset = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
+                let len = u16::from_le_bytes([rest[4], rest[5]]);
+                let crc32 = u32::from_le_bytes([rest[6], rest[7], rest[8], rest[9]]);
+                Ok(Self::WindowEnd { offset, len, crc32 })
             }
             _ => Err(OtaErrorCode::InvalidCommand),
         }
@@ -188,6 +223,16 @@ impl ControlCommand {
                 out[0] = CMD_ABORT;
                 Some(ABORT_CMD_LEN)
             }
+            Self::WindowEnd { offset, len, crc32 } => {
+                if out.len() < WINDOW_END_CMD_LEN {
+                    return None;
+                }
+                out[0] = CMD_WINDOW_END;
+                out[1..5].copy_from_slice(&offset.to_le_bytes());
+                out[5..7].copy_from_slice(&len.to_le_bytes());
+                out[7..11].copy_from_slice(&crc32.to_le_bytes());
+                Some(WINDOW_END_CMD_LEN)
+            }
         }
     }
 }
@@ -195,15 +240,28 @@ impl ControlCommand {
 /// Flow-control or status notification emitted on the **Control Point** characteristic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlNotification {
-    /// Inactive slot erased and ready to accept windowed firmware data (`[0x81]`).
-    Ready,
-    /// Current 4 KB window (or final partial window) flushed to Flash (`[0x82, bytes_written LE]`).
+    /// Target slot is ready to receive windowed firmware data starting at `resume_offset`
+    /// (`[0x81, resume_offset LE]`).
+    Ready {
+        /// Byte offset from which the central should start (or resume) streaming windows.
+        resume_offset: u32,
+    },
+    /// Current 4 KB window (or final partial window) verified and flushed to Flash
+    /// (`[0x82, bytes_written LE]`).
     ChunkAck {
         /// Cumulative firmware bytes persisted to Flash so far.
         bytes_written: u32,
     },
-    /// SHA-256 verified and `otadata` atomically switched; reboot imminent (`[0x83]`).
+    /// SHA-256 + ESP-IDF image validation passed and `otadata` atomically switched; reboot imminent
+    /// (`[0x83]`).
     CommitOk,
+    /// Current window failed length, offset, or CRC-32 check; RAM buffer cleared and session stays
+    /// active so the central can immediately re-stream from `expected_offset`
+    /// (`[0x84, expected_offset LE]`).
+    WindowNak {
+        /// Byte offset at which the central must re-send the window.
+        expected_offset: u32,
+    },
     /// Operation aborted or failed (`[0xFF, error_code]`).
     Error(OtaErrorCode),
 }
@@ -212,9 +270,10 @@ impl ControlNotification {
     /// Encode this notification into `out`, returning the exact byte length written (1, 2, or 5).
     pub fn encode(&self, out: &mut [u8; MAX_NOTIFICATION_LEN]) -> usize {
         match self {
-            Self::Ready => {
+            Self::Ready { resume_offset } => {
                 out[0] = EVT_READY;
-                1
+                out[1..5].copy_from_slice(&resume_offset.to_le_bytes());
+                5
             }
             Self::ChunkAck { bytes_written } => {
                 out[0] = EVT_CHUNK_ACK;
@@ -224,6 +283,11 @@ impl ControlNotification {
             Self::CommitOk => {
                 out[0] = EVT_COMMIT_OK;
                 1
+            }
+            Self::WindowNak { expected_offset } => {
+                out[0] = EVT_WINDOW_NAK;
+                out[1..5].copy_from_slice(&expected_offset.to_le_bytes());
+                5
             }
             Self::Error(code) => {
                 out[0] = EVT_ERROR;
@@ -237,11 +301,16 @@ impl ControlNotification {
     pub fn decode(bytes: &[u8]) -> Result<Self, OtaErrorCode> {
         let (&opcode, rest) = bytes.split_first().ok_or(OtaErrorCode::InvalidCommand)?;
         match opcode {
-            EVT_READY if rest.is_empty() => Ok(Self::Ready),
+            EVT_READY if rest.len() == 4 => Ok(Self::Ready {
+                resume_offset: u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]),
+            }),
             EVT_CHUNK_ACK if rest.len() == 4 => Ok(Self::ChunkAck {
                 bytes_written: u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]),
             }),
             EVT_COMMIT_OK if rest.is_empty() => Ok(Self::CommitOk),
+            EVT_WINDOW_NAK if rest.len() == 4 => Ok(Self::WindowNak {
+                expected_offset: u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]),
+            }),
             EVT_ERROR if rest.len() == 1 => {
                 let code = OtaErrorCode::try_from(rest[0]).map_err(|_| OtaErrorCode::InvalidCommand)?;
                 Ok(Self::Error(code))
@@ -251,10 +320,10 @@ impl ControlNotification {
     }
 }
 
-/// Payload exposed by the **Device Info** characteristic (`Read`, Encrypted / Bonded).
+/// Payload exposed by the **Device Info** characteristic (`Read`).
 ///
 /// Wire layout (6 bytes, Little-Endian):
-/// - Byte `0`: `protocol_version` (`u8`)
+/// - Byte `0`: `protocol_version` (`u8`, currently `2`)
 /// - Byte `1`: `active_slot` (`0` = `ota_0`, `1` = `ota_1`)
 /// - Bytes `2..6`: `max_slot_size` (`u32` LE, maximum target partition capacity in bytes)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -303,4 +372,17 @@ impl DeviceInfo {
             max_slot_size,
         })
     }
+}
+
+/// Standard IEEE 802.3 CRC-32 computed without lookup tables (minimizes `.rodata` footprint).
+pub fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
 }

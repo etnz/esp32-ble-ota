@@ -1,16 +1,15 @@
 //! Standalone minimal BLE OTA bootstrap firmware (`ble-ota-bootstrap`).
 //!
-//! Flashed **once over USB** alongside `partitions.csv` onto new ESP32 boards. Contains no
-//! application logic and no BTHome advertising: it emits only a standard connectable BLE
-//! advertisement exposing the OTA GATT service (`ESP32-BLE-OTA`) and waits to receive its first
-//! application firmware over BLE from a bonded central client.
+//! Flashed over USB alongside the standard 4 MB ESPHome-compatible `partitions.csv` (or uploaded
+//! directly via ESPHome OTA onto an existing ESPHome device). Contains no application logic and
+//! no BTHome advertising: it emits an open-access connectable BLE advertisement (`ESP32-BLE-OTA`)
+//! exposing the OTA GATT service and waits to receive application firmware over BLE.
 //!
-//! ## Reference Board Pinout (ESP32-C3 Super Mini)
-//!
-//! - `BOOT` Button: `GPIO9` (internal pull-up, active low; monitored only after startup completes)
-//! - Status LED: `GPIO8` (active low on ESP32-C3 Super Mini)
-//! - All other GPIOs remain unconfigured (high-impedance input) so downstream board wiring is
-//!   never disturbed during initial bootstrap.
+//! ## Real Rollback Protection
+//! - Arms the hardware watchdog (`TIMG0` MWDT, 20 s) immediately on startup.
+//! - Confirms the running OTA slot (`PendingVerify -> Valid`) **only after** Flash, partition
+//!   discovery, BLE radio initialization, GATT server setup, and initial BLE advertising succeed.
+//! - Keeps feeding a 30 s runtime watchdog in the main advertising and GATT loops.
 
 #![no_std]
 #![no_main]
@@ -23,8 +22,9 @@ use esp_alloc as _;
 use esp_backtrace as _;
 use esp_bootloader_esp_idf::esp_app_desc;
 use esp_hal::clock::CpuClock;
-use esp_hal::gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull};
-use esp_hal::timer::timg::TimerGroup;
+use esp_hal::gpio::{Level, Output, OutputConfig};
+use esp_hal::time::Duration as HalDuration;
+use esp_hal::timer::timg::{MwdtStage, TimerGroup};
 use esp_radio::ble::controller::BleConnector;
 use esp_storage::FlashStorage;
 use log::{info, warn};
@@ -33,51 +33,34 @@ use trouble_host::prelude::*;
 
 use esp32_ble_ota::esp_flash::{
     EspBleTransport, EspOtaFlashBackend, SharedFlash, mark_running_firmware_valid,
-    new_shared_flash, software_reset,
+    new_shared_flash, running_ota_state, software_reset,
 };
 use esp32_ble_ota::{
-    BOOTSTRAP_DEVICE_NAME, BOOTSTRAP_FIRMWARE_NAME, BondStore, ConnectionAuthOutcome,
-    ExtendedAdvertisementPair, FirmwareIdentity, GattDispatchOutcome, MAX_BONDS, OtaEngine,
-    OtaEngineConfig, OtaGattHandler, OtaService, OtaState, OtaStateChannel, PairingConfig,
-    PairingController, REGION_BOND_STORE, monitor_boot_button,
+    BOOTSTRAP_DEVICE_NAME, BOOTSTRAP_FIRMWARE_NAME, ExtendedAdvertisementPair, FirmwareIdentity,
+    GattDispatchOutcome, OtaEngine, OtaEngineConfig, OtaGattHandler, OtaService, OtaState,
+    OtaStateChannel,
 };
 
 esp_app_desc!();
 
 /// Maximum concurrent BLE connections supported by the minimal bootstrap firmware.
 const CONNECTIONS_MAX: usize = 1;
-/// Maximum L2CAP channels (ATT + SMP).
+/// Maximum L2CAP channels (ATT).
 const L2CAP_CHANNELS_MAX: usize = 2;
-/// Two BLE 5 Extended Advertising sets: Set 0 connectable (`AUX_ADV_IND`), Set 1 scannable (`AUX_SCAN_RSP`).
+/// Two BLE 5 Extended Advertising sets: Set 0 legacy connectable (`ADV_IND` + `SCAN_RSP`),
+/// Set 1 extended scannable (`AUX_SCAN_RSP`).
 const ADV_SETS_MAX: usize = 2;
 
 static FLASH: StaticCell<SharedFlash<'static>> = StaticCell::new();
 static RESOURCES: StaticCell<
-    HostResources<DefaultPacketPool, CONNECTIONS_MAX, L2CAP_CHANNELS_MAX, ADV_SETS_MAX, MAX_BONDS>,
+    HostResources<DefaultPacketPool, CONNECTIONS_MAX, L2CAP_CHANNELS_MAX, ADV_SETS_MAX>,
 > = StaticCell::new();
 static OTA_STATE: OtaStateChannel<4> = OtaStateChannel::new();
-static PAIRING: PairingController = PairingController::new(PairingConfig {
-    startup_guard: Duration::from_millis(500),
-    debounce: Duration::from_millis(50),
-    pairing_press: Duration::from_secs(3),
-    reset_press: Duration::from_secs(10),
-    pairing_window: Duration::from_secs(45),
-});
 
 /// Minimal GATT server containing only the standard GAP service and [`OtaService`].
 #[gatt_server]
 struct BootstrapGattServer {
     ota: OtaService,
-}
-
-#[embassy_executor::task]
-async fn boot_button_task(button: Input<'static>) {
-    monitor_boot_button(button, &PAIRING, &OTA_STATE).await;
-}
-
-#[embassy_executor::task]
-async fn pairing_window_task() {
-    PAIRING.run_window_expiration(&OTA_STATE).await;
 }
 
 /// Drive the onboard status LED (active-low on ESP32-C3 Super Mini) according to [`OtaState`].
@@ -99,17 +82,7 @@ async fn status_led_task(mut led: Output<'static>, active_low: bool) {
     let mut last_logged = current;
     loop {
         if current != last_logged {
-            match current {
-                OtaState::PairingOpen => {
-                    info!("BOOT long-press detected -> PairingOpen (45s window)");
-                }
-                OtaState::Idle => {
-                    info!("OTA state -> Idle (Locked)");
-                }
-                other => {
-                    info!("OTA state -> {:?}", other);
-                }
-            }
+            info!("OTA state -> {:?}", current);
             last_logged = current;
         }
         match current {
@@ -125,22 +98,6 @@ async fn status_led_task(mut led: Output<'static>, active_low: bool) {
                 set_on(&mut led, false);
                 if let Either::Second(next) =
                     select(Timer::after(Duration::from_millis(1950)), rx.changed()).await
-                {
-                    current = next;
-                }
-            }
-            OtaState::PairingOpen => {
-                // Distinct 2 Hz blink while pairing window is open.
-                set_on(&mut led, true);
-                if let Either::Second(next) =
-                    select(Timer::after(Duration::from_millis(250)), rx.changed()).await
-                {
-                    current = next;
-                    continue;
-                }
-                set_on(&mut led, false);
-                if let Either::Second(next) =
-                    select(Timer::after(Duration::from_millis(250)), rx.changed()).await
                 {
                     current = next;
                 }
@@ -192,62 +149,54 @@ async fn main(spawner: Spawner) {
 
     let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
 
+    // Arm hardware watchdog early (20 s boot budget) so any crash or deadlock during startup
+    // resets the chip before firmware confirmation, letting a rollback-enabled bootloader revert.
+    let mut timg0 = TimerGroup::new(peripherals.TIMG0);
+    timg0.wdt.set_timeout(MwdtStage::Stage0, HalDuration::from_secs(20));
+    timg0.wdt.enable();
+    timg0.wdt.feed();
+
     // 72 KB internal RAM heap for esp-radio BLE controller + trouble-host.
     esp_alloc::heap_allocator!(size: 72 * 1024);
 
-    let timg0 = TimerGroup::new(peripherals.TIMG0);
     esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
 
     info!("ble-ota-bootstrap starting ({})", BOOTSTRAP_DEVICE_NAME);
 
-    // Configure ONLY the board BOOT button and optional status LED; leave all other GPIOs in
-    // their default high-impedance input state so downstream wiring is never disturbed.
-    let (boot_button, status_led, led_active_low) = {
+    // Configure ONLY the onboard status LED; leave all other GPIOs unconfigured.
+    let (status_led, led_active_low) = {
         #[cfg(feature = "esp32s3")]
         {
-            let boot = Input::new(peripherals.GPIO0, InputConfig::default().with_pull(Pull::Up));
             let led = Output::new(peripherals.GPIO48, Level::Low, OutputConfig::default());
-            (boot, led, false)
+            (led, false)
         }
         #[cfg(not(feature = "esp32s3"))]
         {
-            // ESP32-C3 Super Mini default (also standard on C6/C2/H2):
-            // GPIO9 = BOOT (internal pull-up, active low), GPIO8 = Status LED (active low).
-            let boot = Input::new(peripherals.GPIO9, InputConfig::default().with_pull(Pull::Up));
             let led = Output::new(peripherals.GPIO8, Level::High, OutputConfig::default());
-            (boot, led, true)
+            (led, true)
         }
     };
-
-    spawner.spawn(boot_button_task(boot_button).unwrap());
-    spawner.spawn(pairing_window_task().unwrap());
     spawner.spawn(status_led_task(status_led, led_active_low).unwrap());
 
-    // Initialize shared SPI Flash peripheral and confirm running slot if pending verification.
+    // Initialize shared SPI Flash peripheral and dynamically discover ota_0, ota_1, and otadata.
     let shared_flash: &'static SharedFlash<'static> =
         FLASH.init(new_shared_flash(FlashStorage::new(peripherals.FLASH)));
-    if let Err(err) = mark_running_firmware_valid(shared_flash).await {
-        warn!("Could not mark running firmware valid: {:?}", err);
+
+    if let Ok(ota_state) = running_ota_state(shared_flash).await {
+        info!("Boot OTA state: {:?}", ota_state);
     }
 
-    // Load up to 32 persisted peer bonds from the isolated `bond_store` partition.
-    let mut bond_store = BondStore::new(REGION_BOND_STORE);
-    {
-        let mut guard = shared_flash.lock().await;
-        match bond_store.load(&mut *guard) {
-            Ok(count) => info!("Loaded {} persisted BLE bonds from bond_store", count),
-            Err(err) => warn!("Failed to load bond_store: {:?}", err),
-        }
-    }
-
-    // Initialize OTA Flash backend, compute exact running-partition SHA-256, and create GATT handler.
     let backend = EspOtaFlashBackend::new(shared_flash)
         .await
         .expect("valid ESP-IDF partition table with ota_0, ota_1, and otadata");
+    timg0.wdt.feed();
+
     let (img_len, active_sha256) = backend
         .compute_active_firmware_sha256()
         .await
         .unwrap_or((0, [0u8; 32]));
+    timg0.wdt.feed();
+
     let fw_identity = FirmwareIdentity::new(BOOTSTRAP_FIRMWARE_NAME, active_sha256)
         .expect("valid bootstrap firmware name");
     info!(
@@ -267,18 +216,9 @@ async fn main(spawner: Spawner) {
             .expect("BLE radio initialization failed"),
     );
     let controller = ExternalController::<_, 20>::new(transport);
-
     let resources = RESOURCES.init(HostResources::new());
 
-    // Use the ESP32 controller's factory-burned Public BD_ADDR (read via HCI ReadBdAddr) so
-    // ble-ota-bootstrap and all downstream firmwares share the exact same canonical BLE identity.
-    let stack = trouble_host::new(controller, resources)
-        .set_io_capabilities(IoCapabilities::NoInputNoOutput)
-        .build();
-
-    let synced = bond_store.sync_to_stack(&stack);
-    info!("Synchronized {} bonds into trouble-host security manager", synced);
-
+    let stack = trouble_host::new(controller, resources).build();
     let mut runner = stack.runner();
     let mut peripheral = stack.peripheral();
 
@@ -291,6 +231,9 @@ async fn main(spawner: Spawner) {
     let ext_adv = ExtendedAdvertisementPair::build_bootstrap(&fw_identity)
         .expect("bootstrap extended advertising data fits 251 bytes");
 
+    let mut wdt = timg0.wdt;
+    wdt.feed();
+
     let ble_host_fut = async {
         loop {
             if let Err(err) = runner.run().await {
@@ -300,15 +243,14 @@ async fn main(spawner: Spawner) {
     };
 
     let ota_loop_fut = async {
-        // Give runner.run() a moment to complete initial HCI setup & resolving-list sync
-        // while zero advertising sets are active.
+        // Give runner.run() a moment to complete initial HCI setup.
         Timer::after(Duration::from_millis(100)).await;
+        wdt.feed();
+
+        let mut firmware_confirmed = false;
 
         loop {
-            // Apply any pending >= 10 s bond reset request before advertising.
-            if PAIRING.take_bond_reset_request() {
-                perform_bond_reset(shared_flash, &mut bond_store, &stack).await;
-            }
+            wdt.feed();
 
             let adv_params = AdvertisementParameters::default();
             let sets = ext_adv.as_advertisement_sets(adv_params);
@@ -322,14 +264,26 @@ async fn main(spawner: Spawner) {
                 }
             };
 
-            info!("Advertising as {} (bonds={})", BOOTSTRAP_DEVICE_NAME, bond_store.len());
+            // Confirm running OTA slot ONLY AFTER Flash, BLE radio, GATT server, and advertising
+            // have all come up cleanly.
+            if !firmware_confirmed {
+                match mark_running_firmware_valid(shared_flash).await {
+                    Ok(true) => info!("Confirmed newly OTA-flashed firmware as Valid"),
+                    Ok(false) => {}
+                    Err(err) => warn!("Could not mark running firmware valid: {:?}", err),
+                }
+                wdt.set_timeout(MwdtStage::Stage0, HalDuration::from_secs(30));
+                wdt.feed();
+                firmware_confirmed = true;
+            }
 
-            // Accept incoming connection OR immediately service a >= 10 s bond reset while idle.
-            let conn = match select(advertiser.accept(), PAIRING.wait_bond_reset()).await {
+            info!("Advertising as {} (open access)", BOOTSTRAP_DEVICE_NAME);
+
+            // Wait for a central connection while periodically feeding the watchdog.
+            let conn = match select(advertiser.accept(), Timer::after(Duration::from_secs(10))).await
+            {
                 Either::First(Ok(conn)) => {
-                    // Stop any remaining non-connectable extended advertising set (Set 1)
-                    // immediately so controller resolving-list updates during pairing never hit
-                    // HCI Command Disallowed (0x0C).
+                    // Stop Set 1 (scannable extended adv) while connected.
                     let _ = stack
                         .command(bt_hci::cmd::le::LeSetExtAdvEnable::new(false, &[]))
                         .await;
@@ -340,10 +294,7 @@ async fn main(spawner: Spawner) {
                     continue;
                 }
                 Either::Second(()) => {
-                    let _ = stack
-                        .command(bt_hci::cmd::le::LeSetExtAdvEnable::new(false, &[]))
-                        .await;
-                    perform_bond_reset(shared_flash, &mut bond_store, &stack).await;
+                    // Periodic watchdog feed tick while idle/advertising.
                     continue;
                 }
             };
@@ -356,81 +307,26 @@ async fn main(spawner: Spawner) {
                 }
             };
 
-            // Host-level bond enforcement (Locked rejects unbonded peers; PairingOpen allows bonding).
-            match ota_handler
-                .on_connect(&gatt_conn, &stack, &bond_store, &PAIRING, Instant::now())
-                .await
-            {
-                ConnectionAuthOutcome::Authorized(auth) => {
-                    info!("Peer connected and authorized: {:?}", auth);
-                }
-                ConnectionAuthOutcome::RejectedAndDisconnected => {
-                    info!("Rejected unbonded peer while Locked");
-                    continue;
-                }
-            }
+            // Open access: immediately negotiate BLE 4.2+ DLE (251 octets) for high-throughput OTA.
+            ota_handler.on_connect(&gatt_conn, &stack).await;
+            info!("Peer connected (DLE requested)");
 
-            // Connection event loop.
+            // Connection event loop with persistent 1 s tick deadline (never starved by rapid GATT).
             let mut should_reboot = false;
+            let mut next_tick = Instant::now() + Duration::from_secs(1);
             loop {
-                match select(
-                    gatt_conn.next(),
-                    select(
-                        Timer::after(Duration::from_secs(1)),
-                        PAIRING.wait_bond_reset(),
-                    ),
-                )
-                .await
-                {
+                match select(gatt_conn.next(), Timer::at(next_tick)).await {
                     Either::First(GattConnectionEvent::Disconnected { reason }) => {
                         info!("Disconnected: {:?}", reason);
                         ota_handler.on_disconnect(&OTA_STATE);
                         break;
                     }
-                    Either::First(GattConnectionEvent::PairingComplete { bond, .. }) => {
-                        let mut guard = shared_flash.lock().await;
-                        match ota_handler.on_pairing_complete(
-                            bond,
-                            &mut *guard,
-                            &mut bond_store,
-                            &PAIRING,
-                            &OTA_STATE,
-                        ) {
-                            Ok(true) => {
-                                info!("Persisted new peer bond (total={})", bond_store.len());
-                            }
-                            Ok(false) => {
-                                info!("Non-bonded pairing completed");
-                            }
-                            Err(err) => {
-                                warn!("Failed to persist bond: {:?}", err);
-                            }
-                        }
-                    }
-                    Either::First(GattConnectionEvent::PairingFailed(err)) => {
-                        warn!("Pairing failed: {:?}", err);
-                    }
-                    Either::First(GattConnectionEvent::BondLost) => {
-                        warn!("Peer lost its bond (hold BOOT 3-9s to re-pair, or >=10s to wipe all bonds)");
-                    }
-                    Either::First(GattConnectionEvent::Encrypted { security_level, bond }) => {
-                        info!(
-                            "Link encrypted: {:?} (bonded={})",
-                            security_level,
-                            bond.is_some()
-                        );
-                    }
                     Either::First(GattConnectionEvent::Gatt { event }) => {
+                        wdt.feed();
                         if let GattDispatchOutcome::Handled {
                             should_reboot: reboot,
                         } = ota_handler
-                            .handle_gatt_event(
-                                &server.ota,
-                                &gatt_conn,
-                                event,
-                                &bond_store,
-                                &OTA_STATE,
-                            )
+                            .handle_gatt_event(&server.ota, &gatt_conn, event, &OTA_STATE)
                             .await
                         {
                             if reboot {
@@ -440,17 +336,12 @@ async fn main(spawner: Spawner) {
                         }
                     }
                     Either::First(_) => {}
-                    Either::Second(Either::First(())) => {
+                    Either::Second(()) => {
+                        wdt.feed();
                         ota_handler
                             .poll_timeout(&server.ota, &gatt_conn, &OTA_STATE)
                             .await;
-                    }
-                    Either::Second(Either::Second(())) => {
-                        // Very long press (>= 10 s): disconnect active peer and wipe all bonds.
-                        ota_handler.on_disconnect(&OTA_STATE);
-                        gatt_conn.raw().disconnect();
-                        perform_bond_reset(shared_flash, &mut bond_store, &stack).await;
-                        break;
+                        next_tick = Instant::now() + Duration::from_secs(1);
                     }
                 }
             }
@@ -466,21 +357,4 @@ async fn main(spawner: Spawner) {
     };
 
     embassy_futures::join::join(ble_host_fut, ota_loop_fut).await;
-}
-
-async fn perform_bond_reset<C: Controller, P: PacketPool>(
-    shared_flash: &SharedFlash<'_>,
-    bond_store: &mut BondStore,
-    stack: &Stack<'_, C, P>,
-) {
-    info!("Bond reset requested (>= 10 s BOOT hold); erasing all stored bonds");
-    {
-        let mut guard = shared_flash.lock().await;
-        if let Err(err) = bond_store.erase_all(&mut *guard) {
-            warn!("Failed to erase bond_store: {:?}", err);
-        }
-    }
-    BondStore::clear_stack_bonds(stack);
-    PAIRING.close_pairing();
-    OTA_STATE.set(OtaState::Idle);
 }
