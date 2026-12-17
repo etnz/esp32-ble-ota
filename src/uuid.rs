@@ -17,6 +17,10 @@ use trouble_host::prelude::Uuid;
 // Characteristic Presentation Format (0x2904) Helpers
 // ---------------------------------------------------------------------------
 
+/// Bluetooth SIG Presentation Format (`0x2904`) type code: boolean (`0x00` = false, `0x01` = true).
+pub const GATT_FORMAT_BOOL: u8 = 0x01;
+/// Bluetooth SIG Presentation Format (`0x2904`) type code: unsigned 8-bit integer (`uint8`).
+pub const GATT_FORMAT_UINT8: u8 = 0x04;
 /// Bluetooth SIG Presentation Format (`0x2904`) type code: unsigned 16-bit integer (`uint16`).
 pub const GATT_FORMAT_UINT16: u8 = 0x06;
 /// Bluetooth SIG Presentation Format (`0x2904`) type code: UTF-8 string (`utf8s`).
@@ -25,6 +29,8 @@ pub const GATT_FORMAT_UTF8S: u8 = 0x19;
 pub const GATT_FORMAT_STRUCT: u8 = 0x1B;
 /// Bluetooth SIG Unit UUID (`0x2700`): unitless.
 pub const GATT_UNIT_UNITLESS: u16 = 0x2700;
+/// Bluetooth SIG Unit UUID (`0x27AD`): percentage (`%`).
+pub const GATT_UNIT_PERCENTAGE: u16 = 0x27AD;
 /// Bluetooth SIG Assigned Numbers namespace identifier (`0x01`).
 pub const GATT_NAMESPACE_BT_SIG: u8 = 0x01;
 
@@ -49,6 +55,15 @@ pub const PRESENTATION_FORMAT_STRUCT: [u8; 7] =
 /// Standard 7-byte `0x2904` Presentation Format for a UTF-8 string (`utf8s`, unitless).
 pub const PRESENTATION_FORMAT_UTF8S: [u8; 7] =
     presentation_format(GATT_FORMAT_UTF8S, 0, GATT_UNIT_UNITLESS);
+/// Standard 7-byte `0x2904` Presentation Format for a boolean (`bool`, unitless).
+pub const PRESENTATION_FORMAT_BOOL: [u8; 7] =
+    presentation_format(GATT_FORMAT_BOOL, 0, GATT_UNIT_UNITLESS);
+/// Standard 7-byte `0x2904` Presentation Format for an unsigned 8-bit integer (`uint8`, unitless).
+pub const PRESENTATION_FORMAT_UINT8: [u8; 7] =
+    presentation_format(GATT_FORMAT_UINT8, 0, GATT_UNIT_UNITLESS);
+/// Standard 7-byte `0x2904` Presentation Format for a `uint8` percentage (`0..=100%`).
+pub const PRESENTATION_FORMAT_PERCENT_U8: [u8; 7] =
+    presentation_format(GATT_FORMAT_UINT8, 0, GATT_UNIT_PERCENTAGE);
 /// Standard 7-byte `0x2904` Presentation Format for an unsigned 16-bit integer (`uint16`, unitless).
 pub const PRESENTATION_FORMAT_UINT16: [u8; 7] =
     presentation_format(GATT_FORMAT_UINT16, 0, GATT_UNIT_UNITLESS);

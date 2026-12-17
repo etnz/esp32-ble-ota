@@ -15,6 +15,11 @@ name = "ble-ota-bootstrap"
 path = "src/bin/ble_ota_bootstrap.rs"
 required-features = ["bootstrap"]
 
+[[bin]]
+name = "esp32-ble-ota"
+path = "src/bin/esp32_ble_ota.rs"
+required-features = ["cli"]
+
 [features]
 default = []
 
@@ -27,6 +32,15 @@ esp = [
     "dep:esp-rtos",
     "dep:embedded-io",
     "dep:embedded-io-async",
+]
+
+# Enables the host-side `esp32-ble-ota` BLE OTA uploader CLI binary.
+cli = [
+    "dep:btleplug",
+    "dep:clap",
+    "dep:futures",
+    "dep:tokio",
+    "dep:uuid",
 ]
 
 # Enables the standalone `ble-ota-bootstrap` firmware binary dependencies.
@@ -120,6 +134,13 @@ esp-backtrace = { version = "0.20", optional = true, features = ["panic-handler"
 esp-println = { version = "0.18", optional = true, features = ["log-04"] }
 embassy-executor = { version = "0.10", optional = true }
 log = { version = "0.4", optional = true }
+
+# Optional host-only CLI dependencies (activated via `--features cli`)
+btleplug = { version = "0.11", optional = true }
+clap = { version = "4", features = ["derive"], optional = true }
+futures = { version = "0.3", optional = true }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync"], optional = true }
+uuid = { version = "1", optional = true }
 
 [dev-dependencies]
 critical-section = { version = "1.2", features = ["std"] }
