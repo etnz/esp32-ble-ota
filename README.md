@@ -13,7 +13,7 @@ If your ESP32 already exposes the `esp32-ble-ota` GATT service (for example afte
 
 ### Install
 
-Download a prebuilt binary for **Linux (`x86_64`)**, **Raspberry Pi / Linux (`aarch64`)**, **macOS (`arm64` / `x86_64`)**, or **Windows (`x86_64`)** from the [GitHub Releases](https://github.com/etnz/esp32-ble-ota/releases/latest) page, or install from source:
+Download a prebuilt binary for **Linux (`x86_64`)** or **Raspberry Pi / Linux (`aarch64`)** from the [GitHub Releases](https://github.com/etnz/esp32-ble-ota/releases/latest) page, or install from source:
 
 ```bash
 cargo install --git https://github.com/etnz/esp32-ble-ota --features cli --bin esp32-ble-ota
